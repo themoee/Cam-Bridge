@@ -260,13 +260,17 @@ if (-not $NoRegistry) {
     Invoke-ApplyRegistry
 }
 
-# prove the IFEO chain works before relying on it: if WMI does not answer
-# through the wrapper now, roll the IFEO back so WMI keeps working (the
-# watcher alone still injects what it can).
-try {
-    $null = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-} catch {
-    Write-Warning "WMI does not respond through the IFEO chain ($($_.Exception.Message)) - removing it; the watcher keeps injecting on its own."
+# prove the IFEO chain works before relying on it. NOTE: Invoke-ApplyRegistry
+# just restarted Winmgmt, so give it a moment and retry - a single-shot query
+# right after the restart fails transiently with "Server execution failed".
+$wmiOk = $false
+for ($try = 1; $try -le 4 -and -not $wmiOk; $try++) {
+    Start-Sleep -Seconds 2
+    try { $null = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; $wmiOk = $true }
+    catch { }
+}
+if (-not $wmiOk) {
+    Write-Warning 'WMI does not respond through the IFEO chain - removing it; the watcher keeps injecting on its own.'
     Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue
 }
 
