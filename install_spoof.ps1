@@ -260,6 +260,16 @@ if (-not $NoRegistry) {
     Invoke-ApplyRegistry
 }
 
+# prove the IFEO chain works before relying on it: if WMI does not answer
+# through the wrapper now, roll the IFEO back so WMI keeps working (the
+# watcher alone still injects what it can).
+try {
+    $null = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+} catch {
+    Write-Warning "WMI does not respond through the IFEO chain ($($_.Exception.Message)) - removing it; the watcher keeps injecting on its own."
+    Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue
+}
+
 $act  = New-ScheduledTaskAction -Execute "$dest\spoof_watch.exe" -WorkingDirectory $dest
 $trg  = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
 $set  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
