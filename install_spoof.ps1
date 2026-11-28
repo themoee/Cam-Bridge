@@ -22,7 +22,10 @@
          applies the SAME pairs to those registry values (and the OEMInformation
          shown in "About this PC"), so WMI agrees with the firmware table.
          HKLM\HARDWARE is rebuilt at every boot, so a companion startup task
-         re-applies the registry half automatically.
+         re-applies the registry half automatically. A NEWBORN WmiPrvSE also
+         reads the raw firmware table before cimwin32's first query, so the
+         installer registers spoof_host.exe as the IFEO Debugger for WmiPrvSE.exe
+         - every provider host is launched suspended, injected, THEN resumed.
 
     The original registry values are saved to spoof_backup.json; -Remove puts
     them back. A watcher is used instead of an IFEO "Debugger" because IFEO
@@ -155,7 +158,7 @@ if ($Remove) {
         }
     }
     Get-Process spoof_watch -ErrorAction SilentlyContinue | Stop-Process -Force
-    Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue   # clean up an old IFEO install
+    Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue   # the IFEO Debugger install
 
     if (Test-Path $backupFile) {           # put the SMBIOS-cache registry back
         $b = Get-Content $backupFile -Raw | ConvertFrom-Json
@@ -199,7 +202,7 @@ $dllName = 'smbspoof-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.dll'
 Copy-Item (Join-Path $PSScriptRoot 'smbspoof.dll') (Join-Path $dest $dllName) -Force -ErrorAction Stop
 Set-Content -Path (Join-Path $dest 'smbspoof.name') -Value $dllName -Encoding ASCII
 
-foreach ($f in 'spoof_watch.exe', 'smbspoof.txt') {
+foreach ($f in 'spoof_watch.exe', 'spoof_host.exe', 'smbspoof.txt') {
     $srcF = Join-Path $PSScriptRoot $f
     $dstF = Join-Path $dest $f
     $ok = $false
@@ -221,8 +224,14 @@ foreach ($f in 'spoof_watch.exe', 'smbspoof.txt') {
     }
 }
 
-# a previous install may have used the IFEO approach - drop its value
-if (Test-Path $ifeo) { Remove-ItemProperty -Path $ifeo -Name 'Debugger' -ErrorAction SilentlyContinue }
+# IFEO "Debugger" for WmiPrvSE.exe: makes Windows launch every WMI provider host
+# through spoof_host.exe, which injects smbspoof.dll while the process is still
+# SUSPENDED - before cimwin32.dll loads and reads the raw SMBIOS table. Without
+# this the watcher loses the spawn race (cimwin32 already loaded = real strings
+# cached forever). spoof_host passes COM's inherited activation handle through
+# (bInheritHandles=TRUE), so Winmgmt's activation of its provider host binds.
+New-Item -Path $ifeo -Force | Out-Null
+New-ItemProperty -Path $ifeo -Name 'Debugger' -Value "$dest\spoof_host.exe" -PropertyType String -Force | Out-Null
 
 # --- registry half: save the real values once, then apply the pairs ----------
 if (-not $NoRegistry) {
