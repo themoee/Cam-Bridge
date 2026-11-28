@@ -137,6 +137,68 @@ static LONG WINAPI HookQsiEx(ULONG cls, PVOID inb, ULONG inl,
     return st;
 }
 
+/* ------------------------------------------------- registry read tracing
+   WMI's cimwin32 never read the SMBIOS table (proven: fully-hooked fresh
+   service + provider hosts made zero firmware reads yet still served real
+   strings). So it reads the registry - and we have been blind to that. Hook
+   NtQueryValueKey and log every read of an identity value, so the actual
+   source finally shows up in the log. */
+
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } MY_US;
+typedef struct { ULONG TitleIndex; ULONG Type; ULONG DataLength; UCHAR Data[1]; } MY_KVPI;
+typedef LONG (WINAPI *NtQvk_t)(HANDLE, PVOID, ULONG, PVOID, ULONG, PULONG);
+static NtQvk_t g_origQvk;
+static PVOID  g_zwQvk;
+static PVOID  g_tr5, g_tr6;
+
+static int InterestingName(const char *nm)
+{
+    return _stricmp(nm, "SystemBiosVersion") == 0 ||
+           _stricmp(nm, "BIOSVendor")         == 0 ||
+           _stricmp(nm, "BIOSVersion")        == 0 ||
+           _stricmp(nm, "SystemManufacturer") == 0 ||
+           _stricmp(nm, "SystemProductName")  == 0 ||
+           _stricmp(nm, "SystemFamily")       == 0 ||
+           _stricmp(nm, "SystemSKU")          == 0 ||
+           _stricmp(nm, "BaseBoardManufacturer") == 0 ||
+           _stricmp(nm, "BaseBoardProduct")   == 0 ||
+           _stricmp(nm, "Identifier")         == 0;
+}
+
+static LONG WINAPI HookQvk(HANDLE key, PVOID valNameU, ULONG cls,
+                           PVOID info, ULONG len, PULONG retLen)
+{
+    LONG st = g_origQvk(key, valNameU, cls, info, len, retLen);
+    if (t_inHook || !valNameU) return st;
+    {
+        MY_US *n = (MY_US *)valNameU;
+        if (n->Length && n->Buffer) {
+            char nm[64]; int i, l = n->Length / 2;
+            if (l > 60) l = 60;
+            for (i = 0; i < l; i++) nm[i] = (char)n->Buffer[i];
+            nm[l] = 0;
+            if (InterestingName(nm)) {
+                char data[96]; data[0] = 0;
+                if (st == 0 && info && cls == 2 /*KEY_VALUE_PARTIAL_INFORMATION*/) {
+                    MY_KVPI *kv = (MY_KVPI *)info;
+                    if ((kv->Type == 1 /*REG_SZ*/ || kv->Type == 7 /*REG_MULTI_SZ*/) &&
+                        kv->DataLength > 4) {
+                        int j = 0, maxd = kv->DataLength / 2;
+                        WCHAR *w = (WCHAR *)kv->Data;
+                        if (maxd > 60) maxd = 60;
+                        for (; j < maxd && w[j]; j++) data[j] = (char)w[j];
+                        data[j] = 0;
+                    }
+                }
+                t_inHook = 1;
+                DllLog("qvk %s = '%s'", nm, data);
+                t_inHook = 0;
+            }
+        }
+    }
+    return st;
+}
+
 /* --------------------------------------------------------- IAT patching */
 
 static void PatchModule(PVOID base)
@@ -216,7 +278,6 @@ static void PatchAllModules(void)
 
 /* Patch a module the moment it loads (cimwin32 loads lazily inside WmiPrvSE,
    and it caches SMBIOS data at init - so we must beat its first query). */
-typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } MY_US;
 typedef struct { ULONG Flags; MY_US FullDllName; MY_US BaseDllName; PVOID DllBase; ULONG SizeOfImage; } MY_LDR_NOTIFY;
 
 static void PatchModule(PVOID base);
@@ -310,8 +371,13 @@ static void InstallInlineHooks(void)
     }
     if (g_zwQsi)   { g_tr3 = InstallInline(g_zwQsi,   (PVOID)HookQsi); }
     if (g_zwQsiEx) { g_tr4 = InstallInline(g_zwQsiEx, (PVOID)HookQsiEx); }
-    DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d", g_tr1 != NULL, g_tr2 != NULL,
-           g_tr3 != NULL, g_tr4 != NULL);
+    /* registry-read tracing (see HookQvk) - Nt + Zw variants */
+    g_origQvk = (NtQvk_t)GetProcAddress(ntdll, "NtQueryValueKey");
+    g_zwQvk   = (PVOID)GetProcAddress(ntdll, "ZwQueryValueKey");
+    if (g_origQvk) { g_tr5 = InstallInline((PVOID)g_origQvk, (PVOID)HookQvk); if (g_tr5) g_origQvk = (NtQvk_t)g_tr5; }
+    if (g_zwQvk)   { g_tr6 = InstallInline(g_zwQvk, (PVOID)HookQvk); }
+    DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d qvk=%d zwqvk=%d", g_tr1 != NULL, g_tr2 != NULL,
+           g_tr3 != NULL, g_tr4 != NULL, g_tr5 != NULL, g_tr6 != NULL);
 }
 
 static DWORD WINAPI PollThread(LPVOID arg)
