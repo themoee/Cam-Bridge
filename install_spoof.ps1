@@ -295,6 +295,7 @@ if (-not $NoRegistry) {
         $pairs = Get-Pairs
         $stack = New-Object System.Collections.Stack
         $stack.Push('HKLM:\SYSTEM\CurrentControlSet\Enum')
+        $stack.Push('HKLM:\SYSTEM\CurrentControlSet\Services')
         $nfix = 0
         while ($stack.Count -gt 0) {
             $k = $stack.Pop()

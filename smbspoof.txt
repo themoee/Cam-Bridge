@@ -12,6 +12,12 @@ Amazon Elastic B=>Samsung SSD 980
 Amazon Elastic Network Adapter=>Intel(R) Ethernet Connection
 AWS NVMe Elastic Block Storage=>Samsung NVMe Controller
 
+# underscore variants - device INSTANCE paths / key names (PNPDeviceID) use
+# underscores, so the spaced pairs never matched them
+Amazon_Elastic_B=>Samsung_SSD_980
+Amazon_Elastic_Network=>Intel_R__Ethernet
+AWS_NVMe_Elastic=>Samsung_NVMe
+
 # --- moise's laptop (test values, inert on the server) ---
 ASUSTeK COMPUTER INC.=>Dell Inc.
 ROG Zephyrus G14 GA403UV_GA403UV=>Latitude 5420
