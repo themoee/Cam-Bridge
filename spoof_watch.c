@@ -323,9 +323,13 @@ static int mp_patch_pid(DWORD pid)
     return total;
 }
 
-/* which pids to patch and when (every 2s: new hosts cache a while after birth) */
+/* which pids to patch and when. Fresh hosts are burst-patched (300ms) for
+   their first passes - a newborn host caches the real strings ~100-300ms after
+   birth and the first query through it can arrive before a slow 2s pass - then
+   relaxed to 2s. */
 static DWORD mp_pid[256];
 static DWORD mp_due[256];
+static int   mp_burst[256];
 static int   mp_nslots = 0;
 
 static void mp_schedule(DWORD pid)
@@ -333,7 +337,7 @@ static void mp_schedule(DWORD pid)
     int i;
     for (i = 0; i < mp_nslots; i++)
         if (mp_pid[i] == pid) return;
-    if (mp_nslots < 256) { mp_pid[mp_nslots] = pid; mp_due[mp_nslots] = 0; mp_nslots++; }
+    if (mp_nslots < 256) { mp_pid[mp_nslots] = pid; mp_due[mp_nslots] = 0; mp_burst[mp_nslots] = 8; mp_nslots++; }
 }
 
 static void mp_pass(void)
@@ -346,11 +350,13 @@ static void mp_pass(void)
             if (n < 0) {                       /* process gone - drop the slot */
                 mp_pid[i] = mp_pid[mp_nslots-1];
                 mp_due[i] = mp_due[mp_nslots-1];
+                mp_burst[i] = mp_burst[mp_nslots-1];
                 mp_nslots--;
                 continue;
             }
             if (n > 0) LogW("mempatch pid %lu: %d rewrites", (unsigned long)mp_pid[i], n);
-            mp_due[i] = now + 2000;
+            mp_due[i] = now + (mp_burst[i] > 0 ? 300 : 2000);
+            if (mp_burst[i] > 0) mp_burst[i]--;
         }
         i++;
     }
