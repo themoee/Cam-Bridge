@@ -201,6 +201,161 @@ static int inject(DWORD pid, const char *dll)
     return 1;
 }
 
+/* ---------------------------------------------------------- memory patcher
+   cimwin32 (WMI's provider) caches the SMBIOS identity it read through its
+   unhookable channel (direct syscall - proven on Win11 Home AND Server 2025:
+   hosts injected before cimwin32 load, zero firmware reads through any
+   hookable API, registry fully faked, yet WMI still serves the real strings)
+   in its OWN HEAP. The only remaining lever: find those strings in the host's
+   memory and rewrite them in place - same length, padded, so heap/BSTR length
+   prefixes stay valid. This is what finally makes Win32_BIOS /
+   Win32_ComputerSystem report the fake identity. */
+#define MP_MAX 128
+static char mp_old[MP_MAX][96];
+static char mp_new[MP_MAX][96];   /* padded/truncated to strlen(mp_old[i]) */
+static int  mp_len[MP_MAX];
+static int  mp_n = 0;
+
+static void mp_load(void)
+{
+    char path[MAX_PATH], line[512], *arrow, *val;
+    FILE *f;
+    if (!GetModuleFileNameA(NULL, path, MAX_PATH)) return;
+    {
+        int j = (int)strlen(path) - 1;
+        while (j >= 0 && path[j] != '\\') j--;
+        path[j >= 0 ? j + 1 : 0] = 0;
+    }
+    strcat(path, "smbspoof.txt");
+    f = fopen(path, "r");
+    if (!f) { LogW("mempatch: no smbspoof.txt"); return; }
+    while (fgets(line, sizeof(line), f) && mp_n < MP_MAX) {
+        int ol, vl, k;
+        if (line[0] == '#') continue;
+        arrow = strstr(line, "=>");
+        if (!arrow) continue;
+        *arrow = 0;
+        val = arrow + 2;
+        k = (int)strlen(line) - 1;
+        while (k >= 0 && (line[k]=='\n'||line[k]=='\r'||line[k]==' '||line[k]=='\t')) line[k--] = 0;
+        k = (int)strlen(val) - 1;
+        while (k >= 0 && (val[k]=='\n'||val[k]=='\r'||val[k]==' '||val[k]=='\t')) val[k--] = 0;
+        ol = (int)strlen(line);
+        vl = (int)strlen(val);
+        /* only patch reasonably long "old" strings - rewriting short ones like
+           "1.0" all over a heap would corrupt unrelated data */
+        if (ol < 4 || ol >= 96) continue;
+        memcpy(mp_old[mp_n], line, (SIZE_T)ol + 1);
+        memcpy(mp_new[mp_n], val, (SIZE_T)(vl > ol ? ol : vl));
+        for (k = vl; k < ol; k++) mp_new[mp_n][k] = ' ';
+        mp_new[mp_n][ol] = 0;
+        mp_len[mp_n] = ol;
+        mp_n++;
+    }
+    fclose(f);
+    LogW("mempatch: loaded %d pairs", mp_n);
+}
+
+/* UTF-16LE helper - WMI strings are BSTRs (wide) */
+static int wmem_eq(const unsigned char *p, const char *s, int L)
+{
+    int k;
+    for (k = 0; k < L; k++)
+        if (p[2*k] != (unsigned char)s[k] || p[2*k+1] != 0) return 0;
+    return 1;
+}
+
+/* returns rewrites, or -1 if the process is gone */
+static int mp_patch_pid(DWORD pid)
+{
+    HANDLE proc;
+    MEMORY_BASIC_INFORMATION mbi;
+    unsigned char *addr = NULL;
+    int total = 0, i;
+    if (!mp_n) return 0;
+    proc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!proc) return -1;
+    while (VirtualQueryEx(proc, addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        if (mbi.State == MEM_COMMIT &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+            (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY |
+                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ))) {
+            SIZE_T size = mbi.RegionSize;
+            if (size > 0x4000000) size = 0x4000000;      /* cap huge regions */
+            {
+                unsigned char *buf = (unsigned char *)malloc(size);
+                if (buf) {
+                    SIZE_T got = 0;
+                    if (ReadProcessMemory(proc, mbi.BaseAddress, buf, size, &got) && got) {
+                        for (i = 0; i < mp_n; i++) {
+                            int L = mp_len[i];
+                            unsigned char *p = buf;
+                            SIZE_T n = got;
+                            /* ANSI occurrences */
+                            while (n >= (SIZE_T)L) {
+                                if (p[0] == (unsigned char)mp_old[i][0] && memcmp(p, mp_old[i], L) == 0) {
+                                    if (WriteProcessMemory(proc, (char *)mbi.BaseAddress + (p - buf), mp_new[i], L, NULL)) total++;
+                                    p += L; n -= L;
+                                } else { p++; n--; }
+                            }
+                            /* UTF-16LE occurrences (BSTRs, even-aligned) */
+                            p = buf; n = got;
+                            while (n >= (SIZE_T)(2*L)) {
+                                if (p[0] == (unsigned char)mp_old[i][0] && p[1] == 0 &&
+                                    wmem_eq(p, mp_old[i], L)) {
+                                    unsigned char tmp[192];
+                                    int k;
+                                    for (k = 0; k < L; k++) { tmp[2*k] = (unsigned char)mp_new[i][k]; tmp[2*k+1] = 0; }
+                                    if (WriteProcessMemory(proc, (char *)mbi.BaseAddress + (p - buf), tmp, 2*L, NULL)) total++;
+                                    p += 2*L; n -= 2*L;
+                                } else { p += 2; n -= 2; }
+                            }
+                        }
+                    }
+                    free(buf);
+                }
+            }
+        }
+        addr = (unsigned char *)mbi.BaseAddress + mbi.RegionSize;
+        if (addr < (unsigned char *)mbi.BaseAddress) break;   /* wrapped */
+    }
+    CloseHandle(proc);
+    return total;
+}
+
+/* which pids to patch and when (every 2s: new hosts cache a while after birth) */
+static DWORD mp_pid[256];
+static DWORD mp_due[256];
+static int   mp_nslots = 0;
+
+static void mp_schedule(DWORD pid)
+{
+    int i;
+    for (i = 0; i < mp_nslots; i++)
+        if (mp_pid[i] == pid) return;
+    if (mp_nslots < 256) { mp_pid[mp_nslots] = pid; mp_due[mp_nslots] = 0; mp_nslots++; }
+}
+
+static void mp_pass(void)
+{
+    DWORD now = GetTickCount();
+    int i;
+    for (i = 0; i < mp_nslots; ) {
+        if ((long)(now - mp_due[i]) >= 0) {
+            int n = mp_patch_pid(mp_pid[i]);
+            if (n < 0) {                       /* process gone - drop the slot */
+                mp_pid[i] = mp_pid[mp_nslots-1];
+                mp_due[i] = mp_due[mp_nslots-1];
+                mp_nslots--;
+                continue;
+            }
+            if (n > 0) LogW("mempatch pid %lu: %d rewrites", (unsigned long)mp_pid[i], n);
+            mp_due[i] = now + 2000;
+        }
+        i++;
+    }
+}
+
 /* A DLL mapped into a running process cannot be overwritten, so the installer
    drops it under a unique name and records that name in smbspoof.name. */
 static void ResolveDllName(char *dirWithSlash)
@@ -234,6 +389,7 @@ int main(void)
     ResolveDllName(dll);
     strcat(dll, g_dllbase);
     enable_debug_priv();
+    mp_load();
 
     /* Kill any hosts that were already running (they may have cached SMBIOS
        data before we could inject); WMI respawns them at once. */
@@ -252,6 +408,9 @@ int main(void)
                 pe.dwSize = sizeof(pe);
                 if (Process32First(snap, &pe)) {
                     do {
+                        if (is_target(pe.szExeFile) ||
+                            is_wmg_host(pe.szExeFile, pe.th32ProcessID))
+                            mp_schedule(pe.th32ProcessID);   /* patch it, too */
                         if ((is_target(pe.szExeFile) ||
                              is_wmg_host(pe.szExeFile, pe.th32ProcessID)) &&
                             !seen(pe.th32ProcessID)) {
@@ -270,6 +429,7 @@ int main(void)
                 }
                 CloseHandle(snap);
             }
+            mp_pass();   /* rewrite cached identity strings inside the hosts */
             Sleep(1);   /* must beat cimwin32.dll's initialisation in a new host */
         }
     }
