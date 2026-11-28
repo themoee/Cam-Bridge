@@ -22,10 +22,9 @@
          applies the SAME pairs to those registry values (and the OEMInformation
          shown in "About this PC"), so WMI agrees with the firmware table.
          HKLM\HARDWARE is rebuilt at every boot, so a companion startup task
-         re-applies the registry half automatically. A NEWBORN WmiPrvSE also
-         reads the raw firmware table before cimwin32's first query, so the
-         installer registers spoof_host.exe as the IFEO Debugger for WmiPrvSE.exe
-         - every provider host is launched suspended, injected, THEN resumed.
+         re-applies the registry half automatically. A newborn WmiPrvSE also
+         reads the raw firmware table once, so the watcher's injection path is
+         stripped to the bare minimum to win that spawn race.
 
     The original registry values are saved to spoof_backup.json; -Remove puts
     them back. A watcher is used instead of an IFEO "Debugger" because IFEO
@@ -224,28 +223,6 @@ foreach ($f in 'spoof_watch.exe', 'spoof_host.exe', 'smbspoof.txt') {
     }
 }
 
-# IFEO "Debugger" for WmiPrvSE.exe: makes Windows launch every WMI provider host
-# through spoof_host.exe, which injects smbspoof.dll while the process is still
-# SUSPENDED - before cimwin32.dll loads and reads the raw SMBIOS table. Without
-# this the watcher loses the spawn race (cimwin32 already loaded = real strings
-# cached forever). spoof_host passes COM's inherited activation handle through
-# (bInheritHandles=TRUE), so Winmgmt's activation of its provider host binds.
-New-Item -Path $ifeo -Force | Out-Null
-New-ItemProperty -Path $ifeo -Name 'Debugger' -Value "$dest\spoof_host.exe" -PropertyType String -Force | Out-Null
-# spoof_host runs as NETWORK SERVICE (WmiPrvSE's identity) and must lift/restore
-# the Debugger value around its CreateProcess, or it recurses into itself and the
-# provider host never starts (that is what "IFEO breaks WMI COM activation"
-# actually was). Grant NETWORK SERVICE full control on this one key.
-try {
-    $rk  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-        'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\WmiPrvSE.exe', $true)
-    $acl = $rk.GetAccessControl()
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
-        'NETWORK SERVICE', 'FullControl', 'ContainerInherit', 'None', 'Allow')))
-    $rk.SetAccessControl($acl)
-    $rk.Close()
-} catch { Write-Warning "could not grant NETWORK SERVICE write on the IFEO key: $($_.Exception.Message)" }
-
 # --- registry half: save the real values once, then apply the pairs ----------
 if (-not $NoRegistry) {
     if (-not (Test-Path $backupFile)) {
@@ -260,19 +237,10 @@ if (-not $NoRegistry) {
     Invoke-ApplyRegistry
 }
 
-# prove the IFEO chain works before relying on it. NOTE: Invoke-ApplyRegistry
-# just restarted Winmgmt, so give it a moment and retry - a single-shot query
-# right after the restart fails transiently with "Server execution failed".
-$wmiOk = $false
-for ($try = 1; $try -le 2 -and -not $wmiOk; $try++) {
-    Start-Sleep -Seconds 2
-    $job = Start-Job { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop }
-    if ((Wait-Job $job -Timeout 20) -and $job.State -eq 'Completed') { $wmiOk = $true }
-    Remove-Job $job -Force -ErrorAction SilentlyContinue
-}
-if (-not $wmiOk) {
-    Write-Warning 'WMI does not respond through the IFEO chain - removing it; the watcher keeps injecting on its own.'
-    Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue
+# WMI may need a moment after Invoke-ApplyRegistry's Winmgmt restart before the
+# Task Scheduler cmdlets (which ride on WMI) will work - wait for it, briefly.
+for ($i = 0; $i -lt 15; $i++) {
+    try { $null = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
 }
 
 $act  = New-ScheduledTaskAction -Execute "$dest\spoof_watch.exe" -WorkingDirectory $dest

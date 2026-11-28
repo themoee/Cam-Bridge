@@ -161,43 +161,44 @@ static void enable_debug_priv(void)
     CloseHandle(tok);
 }
 
+/* FAST path - this is a race. A WmiPrvSE spawns with a query already waiting,
+   and cimwin32.dll loads (and reads the raw SMBIOS table ONCE) roughly 100-300
+   ms after birth. Every millisecond counts, so no sleeps and no verification
+   here; the periodic 5 s re-check re-injects anything that missed.
+   (IFEO pre-spawn injection was tried and abandoned: DCOM never dispatches an
+   activation to a wrapped host's grandchild - it loads, injects, hooks, and
+   then sits there with cimwin32 never loading. See spoof_host.log history.) */
 static int inject(DWORD pid, const char *dll)
 {
-    int attempt;
-    for (attempt = 0; attempt < 3; attempt++) {
-        HANDLE proc;
-        LPVOID remote;
-        HANDLE t;
-        SIZE_T len = strlen(dll) + 1;
-        proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
-                           PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
-                           FALSE, pid);
-        if (!proc) { Sleep(30); continue; }
-        remote = VirtualAllocEx(proc, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!remote) { CloseHandle(proc); Sleep(30); continue; }
-        if (!WriteProcessMemory(proc, remote, dll, len, NULL)) {
-            VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-            CloseHandle(proc);
-            Sleep(30);
-            continue;
-        }
-        t = CreateRemoteThread(proc, NULL, 0,
-            (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"),
-            remote, 0, NULL);
-        if (!t) {
-            VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-            CloseHandle(proc);
-            Sleep(30);
-            continue;
-        }
-        WaitForSingleObject(t, 20000);
-        CloseHandle(t);
+    HANDLE proc;
+    LPVOID remote;
+    HANDLE t;
+    SIZE_T len = strlen(dll) + 1;
+
+    proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
+                       PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+                       FALSE, pid);
+    if (!proc) return 0;
+    remote = VirtualAllocEx(proc, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) { CloseHandle(proc); return 0; }
+    if (!WriteProcessMemory(proc, remote, dll, len, NULL)) {
         VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         CloseHandle(proc);
-        Sleep(60);
-        if (has_module(pid, g_dllbase)) return 1;   /* VERIFY it actually loaded */
+        return 0;
     }
-    return 0;
+    t = CreateRemoteThread(proc, NULL, 0,
+        (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"),
+        remote, 0, NULL);
+    if (!t) {
+        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+        CloseHandle(proc);
+        return 0;
+    }
+    WaitForSingleObject(t, 2000);       /* let DllMain finish - it installs the hooks */
+    CloseHandle(t);
+    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+    CloseHandle(proc);
+    return 1;
 }
 
 /* A DLL mapped into a running process cannot be overwritten, so the installer
