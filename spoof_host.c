@@ -142,6 +142,12 @@ int main(int argc, char **argv)
     }
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
+    /* Pass the launcher's STARTUPINFO through (handles, flags, desktop).
+       DCOM hands WmiPrvSE its activation data via inherited handles referenced
+       here; dropping them leaves the host alive but deaf - it runs, injects,
+       hooks... and never answers WMI (verified twice on 2026-11-28). */
+    GetStartupInfoA(&si);
+    si.cb = sizeof(si);
 
     /* NOTE: bInheritHandles=TRUE is essential. When COM (Winmgmt) activates a
        local server it hands the activation data to the launched process via an
