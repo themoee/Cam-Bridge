@@ -462,6 +462,129 @@ static void HexLog(const char *tag, BYTE *p, int n)
     DllLog("%s %s", tag, buf);
 }
 
+/* ---------------- CM / SetupAPI device-ID rewriting ----------------
+   Device instance IDs ("SCSI\DISK&VEN_NVME&PROD_AMAZON_ELASTIC_B\...")
+   come from the kernel PnP manager via cfgmgr32/setupapi - the registry-value
+   hook cannot see them and heap patching loses the race (the reader consumes
+   them the instant they arrive), so rewrite them AT the API boundary, in the
+   caller's own buffer. Pure memory (loader-lock safe). */
+
+static int RewWideBuf(WCHAR *s, SIZE_T nch)
+{
+    int i, hits = 0;
+    if (!s || !nch) return 0;
+    for (i = 0; i < g_npairs; i++) {
+        int L = g_pairs[i].len, k;
+        if (L < 4) continue;
+        for (k = 0; k + L <= (int)nch; k++) {
+            int m, ok = 1;
+            for (m = 0; m < L; m++)
+                if (s[k + m] != (WCHAR)(unsigned char)g_pairs[i].old[m]) { ok = 0; break; }
+            if (ok) {
+                for (m = 0; m < L; m++) s[k + m] = (WCHAR)(unsigned char)g_pairs[i].new[m];
+                k += L - 1; hits++;
+            }
+        }
+    }
+    return hits;
+}
+static int RewAnsiBuf(char *s, SIZE_T nch)
+{
+    int i, hits = 0;
+    if (!s || !nch) return 0;
+    for (i = 0; i < g_npairs; i++) {
+        int L = g_pairs[i].len, k;
+        if (L < 4) continue;
+        for (k = 0; k + L <= (int)nch; k++) {
+            if (s[k] == g_pairs[i].old[0] && memcmp(s + k, g_pairs[i].old, L) == 0) {
+                memcpy(s + k, g_pairs[i].new, L);
+                k += L - 1; hits++;
+            }
+        }
+    }
+    return hits;
+}
+
+/* cfgmgr32 / setupapi signatures - args passed through positionally, outputs
+   rewritten after the original call (CONFIGRET 0 == CR_SUCCESS). */
+typedef DWORD (WINAPI *CMGIDLW_t)(LPCWSTR, DWORD, LPWSTR, ULONG, ULONG);
+typedef DWORD (WINAPI *CMGIDLA_t)(LPCSTR,  DWORD, LPSTR,  ULONG, ULONG);
+typedef DWORD (WINAPI *CMGIDW_t) (DWORD, LPWSTR, ULONG, ULONG);
+typedef DWORD (WINAPI *CMGIDA_t) (DWORD, LPSTR,  ULONG, ULONG);
+typedef BOOL  (WINAPI *SDGIIW_t) (HANDLE, PVOID, LPWSTR, DWORD, LPDWORD);
+typedef BOOL  (WINAPI *SDGIIA_t) (HANDLE, PVOID, LPSTR,  DWORD, LPDWORD);
+
+static CMGIDLW_t g_oGIDLW; static PVOID g_tr9;
+static CMGIDLA_t g_oGIDLA; static PVOID g_tr10;
+static CMGIDW_t  g_oGIDW;  static PVOID g_tr11;
+static CMGIDA_t  g_oGIDA;  static PVOID g_tr12;
+static SDGIIW_t  g_oSIIW;  static PVOID g_tr13;
+static SDGIIA_t  g_oSIIA;  static PVOID g_tr14;
+
+static DWORD WINAPI HookGIDLW(LPCWSTR f, DWORD dn, LPWSTR buf, ULONG blen, ULONG fl)
+{
+    DWORD r = g_oGIDLW(f, dn, buf, blen, fl);
+    if (r == 0 && buf && blen) RewWideBuf(buf, blen);
+    return r;
+}
+static DWORD WINAPI HookGIDLA(LPCSTR f, DWORD dn, LPSTR buf, ULONG blen, ULONG fl)
+{
+    DWORD r = g_oGIDLA(f, dn, buf, blen, fl);
+    if (r == 0 && buf && blen) RewAnsiBuf(buf, blen);
+    return r;
+}
+static DWORD WINAPI HookGIDW(DWORD dn, LPWSTR buf, ULONG blen, ULONG fl)
+{
+    DWORD r = g_oGIDW(dn, buf, blen, fl);
+    if (r == 0 && buf && blen) RewWideBuf(buf, blen);
+    return r;
+}
+static DWORD WINAPI HookGIDA(DWORD dn, LPSTR buf, ULONG blen, ULONG fl)
+{
+    DWORD r = g_oGIDA(dn, buf, blen, fl);
+    if (r == 0 && buf && blen) RewAnsiBuf(buf, blen);
+    return r;
+}
+static BOOL WINAPI HookSIIW(HANDLE set, PVOID dat, LPWSTR id, DWORD idsz, LPDWORD req)
+{
+    BOOL r = g_oSIIW(set, dat, id, idsz, req);
+    if (r && id && idsz) RewWideBuf(id, idsz);
+    return r;
+}
+static BOOL WINAPI HookSIIA(HANDLE set, PVOID dat, LPSTR id, DWORD idsz, LPDWORD req)
+{
+    BOOL r = g_oSIIA(set, dat, id, idsz, req);
+    if (r && id && idsz) RewAnsiBuf(id, idsz);
+    return r;
+}
+
+/* installed once cfgmgr32/setupapi are loaded - they may load after us, so
+   the poll thread retries until both are present (cheap check). */
+static int g_cmDone = 0;
+static void InstallCmHooks(void)
+{
+    HMODULE cm, su;
+    if (g_cmDone) return;
+    cm = GetModuleHandleA("cfgmgr32.dll");
+    su = GetModuleHandleA("setupapi.dll");
+    if (!cm || !su) return;
+    g_oGIDLW = (CMGIDLW_t)GetProcAddress(cm, "CM_Get_Device_ID_ListW");
+    g_oGIDLA = (CMGIDLA_t)GetProcAddress(cm, "CM_Get_Device_ID_ListA");
+    g_oGIDW  = (CMGIDW_t)GetProcAddress(cm, "CM_Get_Device_IDW");
+    g_oGIDA  = (CMGIDA_t)GetProcAddress(cm, "CM_Get_Device_IDA");
+    g_oSIIW  = (SDGIIW_t)GetProcAddress(su, "SetupDiGetDeviceInstanceIdW");
+    g_oSIIA  = (SDGIIA_t)GetProcAddress(su, "SetupDiGetDeviceInstanceIdA");
+    if (g_oGIDLW) { g_tr9  = InstallInline((PVOID)g_oGIDLW, (PVOID)HookGIDLW); if (g_tr9)  g_oGIDLW = (CMGIDLW_t)g_tr9; }
+    if (g_oGIDLA) { g_tr10 = InstallInline((PVOID)g_oGIDLA, (PVOID)HookGIDLA); if (g_tr10) g_oGIDLA = (CMGIDLA_t)g_tr10; }
+    if (g_oGIDW)  { g_tr11 = InstallInline((PVOID)g_oGIDW,  (PVOID)HookGIDW);  if (g_tr11) g_oGIDW  = (CMGIDW_t)g_tr11; }
+    if (g_oGIDA)  { g_tr12 = InstallInline((PVOID)g_oGIDA,  (PVOID)HookGIDA);  if (g_tr12) g_oGIDA  = (CMGIDA_t)g_tr12; }
+    if (g_oSIIW)  { g_tr13 = InstallInline((PVOID)g_oSIIW,  (PVOID)HookSIIW);  if (g_tr13) g_oSIIW  = (SDGIIW_t)g_tr13; }
+    if (g_oSIIA)  { g_tr14 = InstallInline((PVOID)g_oSIIA,  (PVOID)HookSIIA);  if (g_tr14) g_oSIIA  = (SDGIIA_t)g_tr14; }
+    g_cmDone = 1;
+    DllLog("cm hooks: idlistw=%d idlista=%d idw=%d ida=%d siiw=%d siia=%d",
+           g_tr9!=NULL, g_tr10!=NULL, g_tr11!=NULL, g_tr12!=NULL, g_tr13!=NULL, g_tr14!=NULL);
+}
+
 static void InstallInlineHooks(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -498,6 +621,7 @@ static void InstallInlineHooks(void)
     DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d qvk=%d zwqvk=%d qmvk=%d zwqmvk=%d",
            g_tr1 != NULL, g_tr2 != NULL, g_tr3 != NULL, g_tr4 != NULL,
            g_tr5 != NULL, g_tr6 != NULL, g_tr7 != NULL, g_tr8 != NULL);
+    InstallCmHooks();          /* if cfgmgr32/setupapi are already loaded */
 }
 
 static DWORD WINAPI PollThread(LPVOID arg)
@@ -505,6 +629,7 @@ static DWORD WINAPI PollThread(LPVOID arg)
     LONG last76 = -1, lastrsmb = -1;
     (void)arg;
     for (;;) {
+        InstallCmHooks();       /* retry until cfgmgr32/setupapi load */
         PatchAllModules();
         Sleep(500);
         if (g_cls76 != last76 || g_rsmb != lastrsmb) {   /* tripwire dump */
