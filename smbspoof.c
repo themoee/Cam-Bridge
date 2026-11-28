@@ -396,12 +396,19 @@ static void PatchAllModules(void)
 typedef struct { ULONG Flags; MY_US FullDllName; MY_US BaseDllName; PVOID DllBase; ULONG SizeOfImage; } MY_LDR_NOTIFY;
 
 static void PatchModule(PVOID base);
+static void InstallCmHooks(void);   /* loader-notify needs it early */
 
 static VOID CALLBACK DllLoadNotify(ULONG reason, MY_LDR_NOTIFY *data, PVOID ctx)
 {
     (void)ctx;
-    if (reason == 1 && data && data->DllBase)
+    if (reason == 1 && data && data->DllBase) {
         PatchModule((PVOID)data->DllBase);
+        /* Install the CM/SetupAPI hooks the MOMENT those DLLs load - a caller
+           can make its first device call right after load, before a poll-tick
+           would land. NOTE: no DllLog in here (loader lock; fopen = the
+           deaf-host bug) - the poll thread logs the completion instead. */
+        InstallCmHooks();
+    }
 }
 
 static void RegisterDllNotify(void)
@@ -561,6 +568,7 @@ static BOOL WINAPI HookSIIA(HANDLE set, PVOID dat, LPSTR id, DWORD idsz, LPDWORD
 /* installed once cfgmgr32/setupapi are loaded - they may load after us, so
    the poll thread retries until both are present (cheap check). */
 static int g_cmDone = 0;
+static int g_cmLogged = 0;
 static void InstallCmHooks(void)
 {
     HMODULE cm, su;
@@ -580,9 +588,7 @@ static void InstallCmHooks(void)
     if (g_oGIDA)  { g_tr12 = InstallInline((PVOID)g_oGIDA,  (PVOID)HookGIDA);  if (g_tr12) g_oGIDA  = (CMGIDA_t)g_tr12; }
     if (g_oSIIW)  { g_tr13 = InstallInline((PVOID)g_oSIIW,  (PVOID)HookSIIW);  if (g_tr13) g_oSIIW  = (SDGIIW_t)g_tr13; }
     if (g_oSIIA)  { g_tr14 = InstallInline((PVOID)g_oSIIA,  (PVOID)HookSIIA);  if (g_tr14) g_oSIIA  = (SDGIIA_t)g_tr14; }
-    g_cmDone = 1;
-    DllLog("cm hooks: idlistw=%d idlista=%d idw=%d ida=%d siiw=%d siia=%d",
-           g_tr9!=NULL, g_tr10!=NULL, g_tr11!=NULL, g_tr12!=NULL, g_tr13!=NULL, g_tr14!=NULL);
+    g_cmDone = 1;    /* logging happens in the poll thread (loader-lock safety) */
 }
 
 static void InstallInlineHooks(void)
@@ -630,6 +636,12 @@ static DWORD WINAPI PollThread(LPVOID arg)
     (void)arg;
     for (;;) {
         InstallCmHooks();       /* retry until cfgmgr32/setupapi load */
+        if (g_cmDone && !g_cmLogged) {   /* log from a normal thread, not the
+                                            loader-notification callback */
+            g_cmLogged = 1;
+            DllLog("cm hooks: idlistw=%d idlista=%d idw=%d ida=%d siiw=%d siia=%d",
+                   g_tr9!=NULL, g_tr10!=NULL, g_tr11!=NULL, g_tr12!=NULL, g_tr13!=NULL, g_tr14!=NULL);
+        }
         PatchAllModules();
         Sleep(500);
         if (g_cls76 != last76 || g_rsmb != lastrsmb) {   /* tripwire dump */
