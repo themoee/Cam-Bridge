@@ -1,21 +1,20 @@
 /*
  * spoof_watch.c - sits in the background and injects smbspoof.dll into every
- * WmiPrvSE.exe process it sees. Much more robust than an IFEO Debugger (which
- * breaks WMI's COM activation of its own provider host).
+ * WmiPrvSE.exe process it sees, plus the single svchost.exe hosting the
+ * Winmgmt (WMI) service - that process is where WMI actually reads the raw
+ * SMBIOS firmware table. Much more robust than an IFEO Debugger (which breaks
+ * WMI's COM activation of its own provider host).
  *
- * Targets are WmiPrvSE.exe ONLY: some svchosts host critical services, and
- * injecting into those can bugcheck the machine (0xEF) - see is_target().
- *
- * Why this is enough: smbspoof.dll hooks NtQuerySystemInformation inside the
- * target, so cimwin32.dll (the provider that reads SMBIOS) returns the fake
- * strings. The DLL also re-patches modules that load later, so injecting a
- * live process works.
+ * Targets are chosen surgically: blanket svchost injection bugchecks the
+ * machine (0xEF) because a few svchosts host critical services - see
+ * is_target() / is_wmg_host().
  *
  * Build: gcc -o spoof_watch.exe spoof_watch.c -lkernel32 -ladvapi32
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winsvc.h>
 #include <tlhelp32.h>
 #include <string.h>
 #include <stdio.h>
@@ -83,14 +82,51 @@ static int kill_hosts(void)
 
 static int is_target(const char *name)
 {
-    /* WmiPrvSE only - deliberately. svchost.exe was tried and dropped: some
-       svchosts host CRITICAL services (DcomLaunch/RpcSs), and if anything goes
-       wrong inside one of those Windows bugchecks the machine (0xEF
-       CRITICAL_PROCESS_DIED - seen 3x on 2026-11-28). WMI's BIOS/system strings
-       come from the registry (see install_spoof.ps1), so svchost injection bought
-       nothing anyway. WmiPrvSE is not critical - if it ever died from us, WMI
-       just respawns it. */
+    /* WmiPrvSE only - deliberately. Blanket svchost.exe injection bugchecked the
+       machine (0xEF CRITICAL_PROCESS_DIED - seen 3x on 2026-11-28), because a
+       few svchosts host critical services (DcomLaunch/RpcSs). WmiPrvSE is not
+       critical - if it ever died from us, WMI just respawns it.
+       The ONE svchost we DO still inject is the Winmgmt service host - see
+       is_wmg_host() - because WMI's BIOS/system strings are read from the raw
+       firmware table inside THAT process, not in WmiPrvSE. */
     return _stricmp(name, "WmiPrvSE.exe") == 0;
+}
+
+/* PID of the svchost hosting the Winmgmt (WMI) service. That process caches
+   SMBIOS data from the raw firmware table, so it must be hooked too - but it
+   is the only svchost we touch (it is not critical: killing it just makes WMI
+   restart on demand, no bugcheck). */
+static DWORD g_wmgPid  = 0;
+static DWORD g_wmgWhen  = 0;
+
+static DWORD WmgHostPid(void)
+{
+    DWORD now = GetTickCount();
+    if (g_wmgPid && now - g_wmgWhen < 2000) return g_wmgPid;   /* cached 2s */
+    g_wmgWhen = now;
+    g_wmgPid = 0;
+    {
+        SC_HANDLE sc = OpenSCManagerA(NULL, NULL, GENERIC_READ);
+        if (sc) {
+            SC_HANDLE sv = OpenServiceA(sc, "Winmgmt", SERVICE_QUERY_STATUS);
+            if (sv) {
+                BYTE buf[sizeof(SERVICE_STATUS_PROCESS) + 64];
+                DWORD need = 0;
+                if (QueryServiceStatusEx(sv, SC_STATUS_PROCESS_INFO,
+                                         buf, sizeof(buf), &need))
+                    g_wmgPid = ((SERVICE_STATUS_PROCESS *)buf)->dwProcessId;
+                CloseServiceHandle(sv);
+            }
+            CloseServiceHandle(sc);
+        }
+    }
+    return g_wmgPid;
+}
+
+static int is_wmg_host(const char *name, DWORD pid)
+{
+    DWORD wmg = WmgHostPid();
+    return wmg != 0 && pid == wmg && _stricmp(name, "svchost.exe") == 0;
 }
 
 static int has_module(DWORD pid, const char *name)
@@ -215,7 +251,9 @@ int main(void)
                 pe.dwSize = sizeof(pe);
                 if (Process32First(snap, &pe)) {
                     do {
-                        if (is_target(pe.szExeFile) && !seen(pe.th32ProcessID)) {
+                        if ((is_target(pe.szExeFile) ||
+                             is_wmg_host(pe.szExeFile, pe.th32ProcessID)) &&
+                            !seen(pe.th32ProcessID)) {
                             if (inject(pe.th32ProcessID, dll)) {
                                 remember(pe.th32ProcessID);
                                 LogW("%s pid %lu injected+verified (cimwin32=%d)",
