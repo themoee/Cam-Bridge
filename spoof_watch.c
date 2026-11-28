@@ -276,10 +276,12 @@ static int mp_patch_pid(DWORD pid)
     proc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!proc) return -1;
     while (VirtualQueryEx(proc, addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        /* RW regions only: the strings we patch live in heap buffers, and
+           skipping image/read-only regions makes scanning big processes
+           (LockDown Browser is Chromium-sized, hundreds of MB) cheap. */
         if (mbi.State == MEM_COMMIT &&
             !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY |
-                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ))) {
+            (mbi.Protect & PAGE_READWRITE)) {
             SIZE_T size = mbi.RegionSize;
             if (size > 0x4000000) size = 0x4000000;      /* cap huge regions */
             {
@@ -337,7 +339,7 @@ static void mp_schedule(DWORD pid)
     int i;
     for (i = 0; i < mp_nslots; i++)
         if (mp_pid[i] == pid) return;
-    if (mp_nslots < 256) { mp_pid[mp_nslots] = pid; mp_due[mp_nslots] = 0; mp_burst[mp_nslots] = 8; mp_nslots++; }
+    if (mp_nslots < 256) { mp_pid[mp_nslots] = pid; mp_due[mp_nslots] = 0; mp_burst[mp_nslots] = 16; mp_nslots++; }
 }
 
 static void mp_pass(void)
