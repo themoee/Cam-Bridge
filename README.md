@@ -210,8 +210,10 @@ kinds of reader:
 ```
 
 How it works: `spoof_watch.exe` runs as SYSTEM at startup/logon and injects
-`smbspoof.dll` into every WMI provider host (`WmiPrvSE.exe`) and `svchost.exe`.
-The DLL inline-hooks `NtQuerySystemInformation`/`Ex` (and the `Zw*` aliases) and
+`smbspoof.dll` into every WMI provider host (`WmiPrvSE.exe`) — and *only* those:
+some `svchost.exe` instances host critical Windows services, and injecting into
+those can bugcheck the machine (`0xEF CRITICAL_PROCESS_DIED`). The DLL
+inline-hooks `NtQuerySystemInformation`/`Ex` (and the `Zw*` aliases) and
 rewrites the `RSMB` table in place, so `GetSystemFirmwareTable` callers in an
 injected process see the pairs applied.
 
@@ -231,8 +233,8 @@ EC2 box's values and a dev laptop's at once.
 
 Notes:
 
-- Injection cannot reach *protected* processes, so a few `svchost`s show
-  `inject/verify FAILED` in `spoof_watch.log`; those hosts don't read SMBIOS.
+- Injection cannot reach *protected* processes, so a stray `inject/verify FAILED`
+  line in `spoof_watch.log` can appear; those hosts don't read SMBIOS.
 - Apps launched normally are *not* injected — use `spoof_host.exe <app> [args]`
   to start a specific tool with the DLL already in it (that's what
   `smbios_spoofed.ps1` does for verification).

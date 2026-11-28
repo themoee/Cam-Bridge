@@ -3,10 +3,13 @@
  * WmiPrvSE.exe process it sees. Much more robust than an IFEO Debugger (which
  * breaks WMI's COM activation of its own provider host).
  *
- * Why this is enough: smbspoof.dll patches the NtQuerySystemInformation import
- * table entries inside the target, so cimwin32.dll (the provider that reads
- * SMBIOS) returns the fake strings. The DLL also re-patches modules that load
- * later, so injecting a live process works.
+ * Targets are WmiPrvSE.exe ONLY: some svchosts host critical services, and
+ * injecting into those can bugcheck the machine (0xEF) - see is_target().
+ *
+ * Why this is enough: smbspoof.dll hooks NtQuerySystemInformation inside the
+ * target, so cimwin32.dll (the provider that reads SMBIOS) returns the fake
+ * strings. The DLL also re-patches modules that load later, so injecting a
+ * live process works.
  *
  * Build: gcc -o spoof_watch.exe spoof_watch.c -lkernel32 -ladvapi32
  */
@@ -80,8 +83,14 @@ static int kill_hosts(void)
 
 static int is_target(const char *name)
 {
-    /* WmiPrvSE = provider host; svchost = may host the WMI service (Winmgmt) */
-    return _stricmp(name, "WmiPrvSE.exe") == 0 || _stricmp(name, "svchost.exe") == 0;
+    /* WmiPrvSE only - deliberately. svchost.exe was tried and dropped: some
+       svchosts host CRITICAL services (DcomLaunch/RpcSs), and if anything goes
+       wrong inside one of those Windows bugchecks the machine (0xEF
+       CRITICAL_PROCESS_DIED - seen 3x on 2026-11-28). WMI's BIOS/system strings
+       come from the registry (see install_spoof.ps1), so svchost injection bought
+       nothing anyway. WmiPrvSE is not critical - if it ever died from us, WMI
+       just respawns it. */
+    return _stricmp(name, "WmiPrvSE.exe") == 0;
 }
 
 static int has_module(DWORD pid, const char *name)

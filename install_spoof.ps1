@@ -9,9 +9,11 @@
       1. Firmware table. Copies spoof_watch.exe / smbspoof.dll / smbspoof.txt to
          C:\ProgramData\CamBridge and registers spoof_watch.exe to run as SYSTEM
          at startup and at logon. The watcher injects smbspoof.dll into every
-         WmiPrvSE.exe / svchost.exe; the DLL inline-hooks NtQuerySystemInformation
-         and rewrites the SMBIOS strings it returns, so GetSystemFirmwareTable
-         callers in an injected process see the fake identity.
+         WmiPrvSE.exe (ONLY those - some svchosts host critical services and
+         injecting into them can bugcheck the machine); the DLL inline-hooks
+         NtQuerySystemInformation and rewrites the SMBIOS strings it returns,
+         so GetSystemFirmwareTable callers in an injected process see the
+         fake identity.
 
       2. WMI / registry. WMI's Win32_BIOS / Win32_ComputerSystem do NOT read the
          firmware table - cimwin32 returns the SMBIOS cache the kernel publishes
@@ -94,14 +96,20 @@ function Invoke-ApplyRegistry {
         $v = Get-RegValue $biosKey $n
         if ($null -ne $v) {
             $nv = Use-Pairs $v $pairs
-            if ($nv -ne $v) { Set-ItemProperty -Path $biosKey -Name $n -Value $nv }
+            if ($nv -ne $v) {
+                Set-ItemProperty -Path $biosKey -Name $n -Value $nv
+                Write-Host "  BIOS $n : '$v' -> '$nv'"
+            }
         }
     }
     foreach ($n in $sysInfoNames) {
         $v = Get-RegValue $sysInfoKey $n
         if ($null -ne $v) {
             $nv = Use-Pairs $v $pairs
-            if ($nv -ne $v) { Set-ItemProperty -Path $sysInfoKey -Name $n -Value $nv }
+            if ($nv -ne $v) {
+                Set-ItemProperty -Path $sysInfoKey -Name $n -Value $nv
+                Write-Host "  SystemInformation $n : '$v' -> '$nv'"
+            }
         }
     }
     if (-not (Test-Path $oemKey)) { New-Item -Path $oemKey -Force | Out-Null }
