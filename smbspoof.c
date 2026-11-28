@@ -105,16 +105,11 @@ static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
     t_inHook = 1;
     st = g_origQsi(cls, buf, len, retLen);
     if (st == 0 && buf && len) {
-        /* match on content, any class. Log the firmware class (76) plus any
-           call the pairs actually hit, so the log stays small (cls 79/102/182
-           are polled constantly by svchost and would swamp it). */
-        int hits = Rewrite((unsigned char *)buf, len);
-        if (cls == 76) {
-            LogCall(cls, __builtin_return_address(0));
-            HexLog("  buf:", (BYTE *)buf, 64);
-        } else if (hits) {
-            LogCall(cls, __builtin_return_address(0));
-        }
+        /* match on content, any class. NO LOGGING in the hook: cimwin32 reads
+           the firmware during its own DllMain (i.e. under the loader lock), and
+           fopen() from the hook can deadlock the host - it then comes up alive
+           but never answers WMI (the "deaf host" of 2026-11-28). Pure memory. */
+        Rewrite((unsigned char *)buf, len);
     }
     t_inHook = 0;
     return st;
@@ -130,8 +125,7 @@ static LONG WINAPI HookQsiEx(ULONG cls, PVOID inb, ULONG inl,
     if (st == 0 && outb && outl) {
         SIZE_T n = outl;
         if (retLen && *retLen && (SIZE_T)*retLen < n) n = *retLen;
-        if (Rewrite((unsigned char *)outb, n))
-            DllLog("qsiex cls=%lu rewritten", cls);
+        Rewrite((unsigned char *)outb, n);   /* no logging here either - see HookQsi */
     }
     t_inHook = 0;
     return st;
