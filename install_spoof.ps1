@@ -294,26 +294,12 @@ for ($i = 0; $i -lt 15; $i++) {
     try { $null = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 }
 }
 
-# IFEO "Debugger" for WmiPrvSE.exe: launch every WMI provider host through
-# spoof_host.exe, which injects smbspoof.dll while the process is still
-# suspended - before cimwin32.dll loads and reads the raw SMBIOS table. The
-# historical "IFEO breaks WMI COM activation" turned out to be two separate
-# bugs, both now fixed: NETWORK SERVICE needs write access to this key (to lift
-# the Debugger value around its CreateProcess - else it recurses into itself),
-# and the DLL hooks must be pure memory (fopen under the loader lock made
-# wrapped hosts come up alive but deaf). With both fixed, wrapped hosts are
-# healthy AND pre-hooked.
-New-Item -Path $ifeo -Force | Out-Null
-New-ItemProperty -Path $ifeo -Name 'Debugger' -Value "$dest\spoof_host.exe" -PropertyType String -Force | Out-Null
-try {
-    $rk  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-        'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\WmiPrvSE.exe', $true)
-    $acl = $rk.GetAccessControl()
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
-        'NETWORK SERVICE', 'FullControl', 'ContainerInherit', 'None', 'Allow')))
-    $rk.SetAccessControl($acl)
-    $rk.Close()
-} catch { Write-Warning "could not grant NETWORK SERVICE write on the IFEO key: $($_.Exception.Message)" }
+# IFEO "Debugger" for WmiPrvSE.exe was tried and REMOVED (2026-11-28): even
+# with the NETWORK SERVICE permission fix, the STARTUPINFO pass-through and
+# pure-memory hooks, a wrapped provider host never completes DCOM activation
+# (WMI queries hang with CO_E_SERVER_EXEC_FAILURE) - the wrapper context
+# itself breaks it. The watcher (which injects running hosts) is the only
+# reliable mechanism. Keep this key absent.
 
 $act  = New-ScheduledTaskAction -Execute "$dest\spoof_watch.exe" -WorkingDirectory $dest
 $trg  = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
