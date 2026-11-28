@@ -178,13 +178,21 @@ int main(int argc, char **argv)
             Sleep(100);
         }
     }
+    /* Inject AFTER resuming the process. Injecting into a CREATE_SUSPENDED
+       process wedges WmiPrvSE - its loader initialisation deadlocks against
+       our DLL's poll thread / loader notification, and the host comes up
+       alive but never answers WMI (verified 2026-11-28: every query through
+       a suspended-injected host hangs). Resuming first lets it initialise
+       normally, and injecting immediately after still beats cimwin32's first
+       firmware read - that happens on the first query dispatch, after COM
+       registration, comfortably later than our ~50 ms. */
+    ResumeThread(pi.hThread);
     if (!Inject(pi.hProcess, dll)) {
         fprintf(stderr, "warning: injection failed, running unspoofed\n");
         LogF("inject FAILED (dll=%s)", dll);
     } else {
         LogF("inject ok");
     }
-    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
     CloseHandle(pi.hProcess);
