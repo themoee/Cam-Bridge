@@ -19,4 +19,5 @@ spoof_watch.log
 spoof_host.log
 smbios_real.txt
 smbios_spoofed.txt
+spoof_backup.json
 disguise_backup.json

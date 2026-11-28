@@ -1,46 +1,162 @@
 <#
 .SYNOPSIS
-    Installs the SMBIOS spoofer so WMI - and anything else reading the firmware
-    table - reports a fake PC identity instead of the Amazon EC2 one.
+    Installs the SMBIOS spoofer so the machine presents a fake ordinary-PC
+    identity to everything that reads the firmware table - AND to WMI.
 
 .DESCRIPTION
-    Copies spoof_watch.exe / smbspoof.dll / smbspoof.txt to C:\ProgramData\CamBridge
-    and registers spoof_watch.exe to run as SYSTEM at startup and at logon. The
-    watcher injects smbspoof.dll into every WmiPrvSE.exe (the WMI provider host);
-    the DLL rewrites the SMBIOS strings returned by NtQuerySystemInformation,
-    using the old=>new pairs in smbspoof.txt.
+    Two halves, both driven by the old=>new pairs in smbspoof.txt:
 
-    A watcher is used instead of an IFEO "Debugger" because IFEO breaks WMI's
-    COM activation of its own provider host.
+      1. Firmware table. Copies spoof_watch.exe / smbspoof.dll / smbspoof.txt to
+         C:\ProgramData\CamBridge and registers spoof_watch.exe to run as SYSTEM
+         at startup and at logon. The watcher injects smbspoof.dll into every
+         WmiPrvSE.exe / svchost.exe; the DLL inline-hooks NtQuerySystemInformation
+         and rewrites the SMBIOS strings it returns, so GetSystemFirmwareTable
+         callers in an injected process see the fake identity.
+
+      2. WMI / registry. WMI's Win32_BIOS / Win32_ComputerSystem do NOT read the
+         firmware table - cimwin32 returns the SMBIOS cache the kernel publishes
+         under HKLM\HARDWARE\DESCRIPTION\System\BIOS and
+         HKLM\SYSTEM\CurrentControlSet\Control\SystemInformation. This script
+         applies the SAME pairs to those registry values (and the OEMInformation
+         shown in "About this PC"), so WMI agrees with the firmware table.
+         HKLM\HARDWARE is rebuilt at every boot, so a companion startup task
+         re-applies the registry half automatically.
+
+    The original registry values are saved to spoof_backup.json; -Remove puts
+    them back. A watcher is used instead of an IFEO "Debugger" because IFEO
+    breaks WMI's COM activation of its own provider host.
 
     Run elevated. Undo with -Remove.
 
 .EXAMPLE
     .\install_spoof.ps1
     .\install_spoof.ps1 -Remove
+    .\install_spoof.ps1 -NoRegistry      # firmware table only
 #>
 [CmdletBinding()]
 param(
-    [Parameter()][switch]$Remove
+    [Parameter()][switch]$Remove,
+    [Parameter()][switch]$NoRegistry,
+    # internal: just (re)apply the registry identity and exit - used by the
+    # companion startup task, which must redo it after every boot because
+    # HKLM\HARDWARE is rebuilt from SMBIOS at boot.
+    [Parameter()][switch]$ApplyRegistry
 )
 
 $ErrorActionPreference = 'Stop'
 $dest = 'C:\ProgramData\CamBridge'
 $taskName = 'WmiPrvSe Spoof'
+$regTaskName = 'SMBIOS Spoof Registry'
+$backupFile = Join-Path $PSScriptRoot 'spoof_backup.json'
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\WmiPrvSE.exe'
+
+# the SMBIOS cache WMI actually reads (see .DESCRIPTION)
+$biosKey    = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+$sysInfoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'
+$oemKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
+$biosNames    = @('SystemManufacturer','SystemProductName','SystemFamily','SystemSKU',
+                  'BaseBoardManufacturer','BaseBoardProduct','BIOSVersion','BIOSReleaseDate')
+$sysInfoNames = @('SystemManufacturer','SystemProductName')
+$oemNames     = @('Manufacturer','Model')
+$oemSrc       = @{ Manufacturer = 'SystemManufacturer'; Model = 'SystemProductName' }
+
+function Get-RegValue($key, $name) {
+    try { return (Get-ItemProperty -Path $key -Name $name -ErrorAction Stop).$name } catch { return $null }
+}
+
+function Get-Pairs {
+    $pairs = @()
+    $cfg = Join-Path $PSScriptRoot 'smbspoof.txt'
+    if (-not (Test-Path $cfg)) { return $pairs }
+    foreach ($line in Get-Content $cfg) {
+        if ($line -match '^\s*#') { continue }
+        $i = $line.IndexOf('=>')
+        if ($i -lt 0) { continue }
+        $old = $line.Substring(0, $i).Trim()
+        $new = $line.Substring($i + 2).Trim()
+        if ($old) { $pairs += [pscustomobject]@{ old = $old; new = $new } }
+    }
+    return $pairs
+}
+
+# apply the old=>new pairs to a string exactly like smbspoof.dll does to the
+# firmware table (in file order, so 'm7i-flex.large' is replaced before 'm7i-flex')
+function Use-Pairs([string]$value, $pairs) {
+    if (-not $value) { return $value }
+    foreach ($p in $pairs) { if ($value.Contains($p.old)) { $value = $value.Replace($p.old, $p.new) } }
+    return $value
+}
+
+function Invoke-ApplyRegistry {
+    $pairs = Get-Pairs
+    if (-not $pairs.Count) { Write-Warning 'smbspoof.txt has no old=>new pairs - registry left alone.'; return }
+    foreach ($n in $biosNames) {
+        $v = Get-RegValue $biosKey $n
+        if ($null -ne $v) {
+            $nv = Use-Pairs $v $pairs
+            if ($nv -ne $v) { Set-ItemProperty -Path $biosKey -Name $n -Value $nv }
+        }
+    }
+    foreach ($n in $sysInfoNames) {
+        $v = Get-RegValue $sysInfoKey $n
+        if ($null -ne $v) {
+            $nv = Use-Pairs $v $pairs
+            if ($nv -ne $v) { Set-ItemProperty -Path $sysInfoKey -Name $n -Value $nv }
+        }
+    }
+    if (-not (Test-Path $oemKey)) { New-Item -Path $oemKey -Force | Out-Null }
+    foreach ($n in $oemNames) {
+        $v = Get-RegValue $oemKey $n
+        if ($null -eq $v) { $v = Get-RegValue $sysInfoKey $oemSrc[$n] }   # fall back to the (now spoofed) system info
+        if ($null -ne $v) {
+            $nv = Use-Pairs $v $pairs
+            if ($nv -ne (Get-RegValue $oemKey $n)) { Set-ItemProperty -Path $oemKey -Name $n -Value $nv }
+        }
+    }
+    # make WMI re-read it now instead of at the next reboot
+    try { Restart-Service Winmgmt -Force -ErrorAction Stop } catch { }
+}
 
 $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $elev = (New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole(
     [System.Security.Principal.WindowsBuiltinRole]::Administrator)
 if (-not $elev) { Write-Error 'Run this from an elevated PowerShell.'; exit 1 }
 
+if ($ApplyRegistry) {                    # companion task: redo the registry half only
+    Invoke-ApplyRegistry
+    exit 0
+}
+
 if ($Remove) {
-    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    foreach ($t in $taskName, $regTaskName) {
+        if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $t -Confirm:$false
+        }
     }
     Get-Process spoof_watch -ErrorAction SilentlyContinue | Stop-Process -Force
     Remove-Item $ifeo -Recurse -ErrorAction SilentlyContinue   # clean up an old IFEO install
+
+    if (Test-Path $backupFile) {           # put the SMBIOS-cache registry back
+        $b = Get-Content $backupFile -Raw | ConvertFrom-Json
+        foreach ($n in $biosNames) {
+            if ($null -ne $b.bios.$n) { Set-ItemProperty -Path $biosKey -Name $n -Value $b.bios.$n }
+            else { Remove-ItemProperty -Path $biosKey -Name $n -ErrorAction SilentlyContinue }
+        }
+        foreach ($n in $sysInfoNames) {
+            if ($null -ne $b.sysinfo.$n) { Set-ItemProperty -Path $sysInfoKey -Name $n -Value $b.sysinfo.$n }
+            else { Remove-ItemProperty -Path $sysInfoKey -Name $n -ErrorAction SilentlyContinue }
+        }
+        if (Test-Path $oemKey) {
+            foreach ($n in $oemNames) {
+                if ($null -ne $b.oem.$n) { Set-ItemProperty -Path $oemKey -Name $n -Value $b.oem.$n }
+                else { Remove-ItemProperty -Path $oemKey -Name $n -ErrorAction SilentlyContinue }
+            }
+            if ($b.createdOemKey) { Remove-Item -Path $oemKey -Force -ErrorAction SilentlyContinue }
+        }
+        try { Restart-Service Winmgmt -Force -ErrorAction Stop } catch { }
+        Write-Host 'Registry identity restored.'
+    }
     Write-Host 'Removed. Restart WmiPrvSE (or reboot) to fully un-spoof.'
     exit 0
 }
@@ -52,29 +168,72 @@ Start-Sleep -Milliseconds 600
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 # let the watcher / injected DLL (runs as NETWORK SERVICE) read the config and write logs
 icacls $dest /grant '*S-1-5-11:(OI)(CI)M' /T | Out-Null
-foreach ($f in 'spoof_watch.exe', 'smbspoof.dll', 'smbspoof.txt') {
+
+# The DLL is copied under a UNIQUE name: a DLL mapped into an already-running
+# process (there are ~80 svchosts holding it) cannot be overwritten or deleted,
+# so a fixed filename silently stays stale. The tools read smbspoof.name.
+$dllName = 'smbspoof-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.dll'
+Copy-Item (Join-Path $PSScriptRoot 'smbspoof.dll') (Join-Path $dest $dllName) -Force -ErrorAction Stop
+Set-Content -Path (Join-Path $dest 'smbspoof.name') -Value $dllName -Encoding ASCII
+
+foreach ($f in 'spoof_watch.exe', 'smbspoof.txt') {
     $srcF = Join-Path $PSScriptRoot $f
     $dstF = Join-Path $dest $f
-    for ($i = 0; $i -lt 6; $i++) {
-        try { Copy-Item $srcF $dstF -Force -ErrorAction Stop; break }
-        catch {
-            # the DLL/EXE may be mapped by a still-running process - move it aside and retry
-            try { Move-Item $dstF "$dstF.old" -Force -ErrorAction SilentlyContinue } catch { }
-            Start-Sleep -Milliseconds 400
-        }
+    $ok = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            # IMPORTANT: a DLL that is currently mapped into any process cannot be
+            # overwritten, but it CAN be deleted (the loader allows delete-share).
+            if (Test-Path $dstF) { Remove-Item $dstF -Force -ErrorAction Stop }
+            Start-Sleep -Milliseconds 150
+            Copy-Item $srcF $dstF -Force -ErrorAction Stop
+            $ok = $true
+            break
+        } catch { Start-Sleep -Milliseconds 400 }
+    }
+    if (-not $ok) {
+        Write-Warning "could not update $f - still held by a running process"
+    } elseif ((Get-Item $dstF).Length -ne (Get-Item $srcF).Length) {
+        Write-Warning "$f appears stale after copy (size mismatch)"
     }
 }
 
 # a previous install may have used the IFEO approach - drop its value
 if (Test-Path $ifeo) { Remove-ItemProperty -Path $ifeo -Name 'Debugger' -ErrorAction SilentlyContinue }
+
+# --- registry half: save the real values once, then apply the pairs ----------
+if (-not $NoRegistry) {
+    if (-not (Test-Path $backupFile)) {
+        $backup = [ordered]@{ bios = @{}; sysinfo = @{}; oem = @{}; createdOemKey = -not (Test-Path $oemKey) }
+        foreach ($n in $biosNames)    { $backup.bios[$n]    = Get-RegValue $biosKey    $n }
+        foreach ($n in $sysInfoNames) { $backup.sysinfo[$n] = Get-RegValue $sysInfoKey $n }
+        foreach ($n in $oemNames)     { $backup.oem[$n]     = Get-RegValue $oemKey     $n }
+        $backup | ConvertTo-Json -Depth 4 | Set-Content -Path $backupFile -Encoding UTF8
+        Write-Host "Saved real registry identity to $backupFile (restored by -Remove)."
+    }
+    Invoke-ApplyRegistry
+}
+
 $act  = New-ScheduledTaskAction -Execute "$dest\spoof_watch.exe" -WorkingDirectory $dest
 $trg  = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
 $set  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 $prin = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName $taskName -Action $act -Trigger $trg -Settings $set -Principal $prin -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
+
+if (-not $NoRegistry) {
+    # HKLM\HARDWARE is rebuilt from SMBIOS at every boot, so redo the registry
+    # half at startup + logon (idempotent - the pairs only match the real strings).
+    $rAct  = New-ScheduledTaskAction -Execute 'powershell.exe' `
+             -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -ApplyRegistry"
+    $rPrin = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $regTaskName -Action $rAct -Trigger $trg -Settings $set -Principal $rPrin -Force | Out-Null
+    Write-Host "Registry identity re-applied at every boot (task '$regTaskName')."
+}
 Start-Sleep -Seconds 3
 
 Write-Host "Installed. Watcher is running and injecting WmiPrvSE hosts."
-Write-Host 'Verify:  .\disguise_server.ps1 -Status    (WMI line should now say Dell)'
+Write-Host ("  spy dll: {0} ({1} bytes)" -f $dllName, (Get-Item (Join-Path $dest $dllName)).Length)
+Write-Host 'Verify:  Get-CimInstance Win32_BIOS     (Manufacturer should now be faked)'
+Write-Host '         .\dump_smbios.ps1                 (raw table - run via spoof_host.exe for injected view)'
 Write-Host 'Undo:    .\install_spoof.ps1 -Remove'

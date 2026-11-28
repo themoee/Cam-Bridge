@@ -19,6 +19,7 @@
 
 static DWORD g_seen[512];
 static int   g_nseen = 0;
+static char  g_dllbase[64] = "smbspoof.dll";   /* actual DLL filename (see smbspoof.name) */
 
 static int seen(DWORD pid)
 {
@@ -117,34 +118,62 @@ static void enable_debug_priv(void)
 
 static int inject(DWORD pid, const char *dll)
 {
-    HANDLE proc;
-    LPVOID remote;
-    HANDLE t;
-    SIZE_T len = strlen(dll) + 1;
-    proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
-                       PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
-                       FALSE, pid);
-    if (!proc) return 0;
-    remote = VirtualAllocEx(proc, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) { CloseHandle(proc); return 0; }
-    if (!WriteProcessMemory(proc, remote, dll, len, NULL)) {
+    int attempt;
+    for (attempt = 0; attempt < 3; attempt++) {
+        HANDLE proc;
+        LPVOID remote;
+        HANDLE t;
+        SIZE_T len = strlen(dll) + 1;
+        proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
+                           PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+                           FALSE, pid);
+        if (!proc) { Sleep(30); continue; }
+        remote = VirtualAllocEx(proc, NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!remote) { CloseHandle(proc); Sleep(30); continue; }
+        if (!WriteProcessMemory(proc, remote, dll, len, NULL)) {
+            VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+            CloseHandle(proc);
+            Sleep(30);
+            continue;
+        }
+        t = CreateRemoteThread(proc, NULL, 0,
+            (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"),
+            remote, 0, NULL);
+        if (!t) {
+            VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+            CloseHandle(proc);
+            Sleep(30);
+            continue;
+        }
+        WaitForSingleObject(t, 20000);
+        CloseHandle(t);
         VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         CloseHandle(proc);
-        return 0;
+        Sleep(60);
+        if (has_module(pid, g_dllbase)) return 1;   /* VERIFY it actually loaded */
     }
-    t = CreateRemoteThread(proc, NULL, 0,
-        (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"),
-        remote, 0, NULL);
-    if (!t) {
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseHandle(proc);
-        return 0;
+    return 0;
+}
+
+/* A DLL mapped into a running process cannot be overwritten, so the installer
+   drops it under a unique name and records that name in smbspoof.name. */
+static void ResolveDllName(char *dirWithSlash)
+{
+    char namepath[MAX_PATH], line[128], *nl;
+    FILE *f;
+    strcpy(namepath, dirWithSlash);
+    strcat(namepath, "smbspoof.name");
+    f = fopen(namepath, "r");
+    if (!f) return;
+    if (fgets(line, sizeof(line), f)) {
+        nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        if (line[0]) {
+            strncpy(g_dllbase, line, sizeof(g_dllbase) - 1);
+            g_dllbase[sizeof(g_dllbase) - 1] = 0;
+        }
     }
-    WaitForSingleObject(t, 20000);
-    CloseHandle(t);
-    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-    CloseHandle(proc);
-    return 1;
+    fclose(f);
 }
 
 int main(void)
@@ -156,44 +185,45 @@ int main(void)
         while (j >= 0 && dll[j] != '\\') j--;
         dll[j >= 0 ? j + 1 : 0] = 0;
     }
-    strcat(dll, "smbspoof.dll");
+    ResolveDllName(dll);
+    strcat(dll, g_dllbase);
     enable_debug_priv();
 
     /* Kill any hosts that were already running (they may have cached SMBIOS
        data before we could inject); WMI respawns them at once. */
     LogW("watcher start, killed %d existing hosts", kill_hosts());
 
-    for (;;) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32 pe;
-            pe.dwSize = sizeof(pe);
-            if (Process32First(snap, &pe)) {
-                do {
-                    if (is_target(pe.szExeFile) && !seen(pe.th32ProcessID)) {
-                        if (inject(pe.th32ProcessID, dll)) {
-                            /* If cimwin32 is already loaded+initialised it has
-                               already cached the real strings - let it respawn. */
-                            if (has_module(pe.th32ProcessID, "cimwin32.dll")) {
-                                HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                                LogW("pid %lu (%s) already had cimwin32 - killing for clean respawn",
-                                     (unsigned long)pe.th32ProcessID, pe.szExeFile);
-                                if (h) { TerminateProcess(h, 0); CloseHandle(h); }
+    {
+        DWORD last_reset = GetTickCount();
+        for (;;) {
+            if (GetTickCount() - last_reset > 5000) {   /* periodic full re-check */
+                g_nseen = 0;
+                last_reset = GetTickCount();
+            }
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32 pe;
+                pe.dwSize = sizeof(pe);
+                if (Process32First(snap, &pe)) {
+                    do {
+                        if (is_target(pe.szExeFile) && !seen(pe.th32ProcessID)) {
+                            if (inject(pe.th32ProcessID, dll)) {
+                                remember(pe.th32ProcessID);
+                                LogW("%s pid %lu injected+verified (cimwin32=%d)",
+                                     pe.szExeFile, (unsigned long)pe.th32ProcessID,
+                                     has_module(pe.th32ProcessID, "cimwin32.dll"));
                             } else {
                                 remember(pe.th32ProcessID);
-                                LogW("injected into %s pid %lu (clean)",
+                                LogW("inject/verify FAILED %s pid %lu",
                                      pe.szExeFile, (unsigned long)pe.th32ProcessID);
                             }
-                        } else {
-                            LogW("inject FAILED for pid %lu (err=%lu)",
-                                 (unsigned long)pe.th32ProcessID, (unsigned long)GetLastError());
                         }
-                    }
-                } while (Process32Next(snap, &pe));
+                    } while (Process32Next(snap, &pe));
+                }
+                CloseHandle(snap);
             }
-            CloseHandle(snap);
+            Sleep(1);   /* must beat cimwin32.dll's initialisation in a new host */
         }
-        Sleep(10);
     }
     return 0;
 }

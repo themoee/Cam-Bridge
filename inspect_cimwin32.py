@@ -3,8 +3,11 @@ import pefile
 targets = [
     r"C:\Windows\System32\kernelbase.dll",
     r"C:\Windows\System32\kernel32.dll",
+    r"C:\Windows\System32\wbem\cimwin32.dll",
+    r"C:\Windows\System32\wbem\wmiutils.dll",
+    r"C:\Windows\System32\wbem\wbemsvc.dll",
 ]
-keys = ("ntquerysystem", "firmware")
+keys = ("ntquerysystem", "firmware", "systeminformation")
 
 for path in targets:
     print(f"=== {path} ===")

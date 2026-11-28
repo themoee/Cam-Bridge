@@ -193,7 +193,61 @@ Caveats (honest ones):
 
 ---
 
-## 8. Build a standalone .exe (optional)
+## 8. SMBIOS spoofer (firmware table + WMI identity)
+
+`disguise_server.ps1` rewrites the registry, which is what WMI reads. Some tools
+skip the registry and read the raw SMBIOS firmware table instead
+(`GetSystemFirmwareTable`), where a registry-only disguise is invisible.
+`install_spoof.ps1` fakes *that* too, driven by the `old=>new` pairs in
+`smbspoof.txt`, so the machine presents one consistent ordinary-PC identity to both
+kinds of reader:
+
+```powershell
+.\dump_smbios.ps1                  # see the strings this machine exposes (feed them to smbspoof.txt)
+.\install_spoof.ps1                # fake the firmware table AND the WMI/registry cache
+.\install_spoof.ps1 -NoRegistry    # firmware table only
+.\install_spoof.ps1 -Remove        # undo everything
+```
+
+How it works: `spoof_watch.exe` runs as SYSTEM at startup/logon and injects
+`smbspoof.dll` into every WMI provider host (`WmiPrvSE.exe`) and `svchost.exe`.
+The DLL inline-hooks `NtQuerySystemInformation`/`Ex` (and the `Zw*` aliases) and
+rewrites the `RSMB` table in place, so `GetSystemFirmwareTable` callers in an
+injected process see the pairs applied.
+
+WMI itself is the subtle part: `Win32_BIOS` / `Win32_ComputerSystem` do **not**
+read the firmware table — `cimwin32` returns the SMBIOS cache the kernel
+publishes under `HKLM\HARDWARE\DESCRIPTION\System\BIOS` and
+`HKLM\SYSTEM\CurrentControlSet\Control\SystemInformation`. So the installer
+applies the same pairs to those registry values (and the `OEMInformation` shown
+in "About this PC") and re-applies them at every boot via a companion task,
+since `HKLM\HARDWARE` is rebuilt from SMBIOS on each boot. The real values are
+saved to `spoof_backup.json` and put back by `-Remove`.
+
+`smbspoof.txt` is one `old=>new` pair per line, `#` starts a comment. Values are
+padded/truncated to the old length inside the table (SMBIOS string indexes must
+not shift). Pairs only match if the string is present, so one file can carry an
+EC2 box's values and a dev laptop's at once.
+
+Notes:
+
+- Injection cannot reach *protected* processes, so a few `svchost`s show
+  `inject/verify FAILED` in `spoof_watch.log`; those hosts don't read SMBIOS.
+- Apps launched normally are *not* injected — use `spoof_host.exe <app> [args]`
+  to start a specific tool with the DLL already in it (that's what
+  `smbios_spoofed.ps1` does for verification).
+- The `WmiPrvSe Spoof` task is registered with a SYSTEM principal, so it may not
+  show up in `Get-ScheduledTask` from a non-elevated shell — that's expected.
+- `install_spoof.ps1` and `disguise_server.ps1 -InstallStartupTask` both write
+  the BIOS registry values; both aim at the same Dell identity, so either is
+  fine, but you'll see two tasks if you use both.
+- Run elevated. The DLL's log (`smbspoof.log` next to it) records the firmware
+  class (76) reads and any call the pairs actually rewrote — everything else is
+  left out to keep it small.
+
+---
+
+## 9. Build a standalone .exe (optional)
 
 So the other laptop doesn't need Python installed:
 

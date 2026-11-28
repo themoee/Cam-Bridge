@@ -116,7 +116,24 @@ int main(int argc, char **argv)
         while (j >= 0 && dll[j] != '\\') j--;
         dll[j >= 0 ? j + 1 : 0] = 0;
     }
-    strcat(dll, "smbspoof.dll");
+    /* the installer drops the DLL under a unique name and records it, because a
+       mapped DLL cannot be overwritten (see install_spoof.ps1) */
+    {
+        char namepath[MAX_PATH], line[128], *nl;
+        FILE *nf;
+        strcpy(namepath, dll);
+        strcat(namepath, "smbspoof.name");
+        nf = fopen(namepath, "r");
+        if (nf) {
+            if (fgets(line, sizeof(line), nf)) {
+                nl = strpbrk(line, "\r\n");
+                if (nl) *nl = 0;
+                if (line[0]) strcat(dll, line);
+                else strcat(dll, "smbspoof.dll");
+            } else strcat(dll, "smbspoof.dll");
+            fclose(nf);
+        } else strcat(dll, "smbspoof.dll");
+    }
 
     for (i = 1; i < argc; i++) {
         strcat(cmdline, "\"");

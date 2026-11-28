@@ -55,13 +55,20 @@ typedef LONG (WINAPI *NtQsi_t)   (ULONG, PVOID, ULONG, PULONG);
 typedef LONG (WINAPI *NtQsiEx_t) (ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
 static NtQsi_t   g_origQsi;
 static NtQsiEx_t  g_origQsiEx;
+/* ntdll exports Nt* and Zw* as SEPARATE stubs. cimwin32 is known to call the
+   Zw* names, so hooking only Nt* misses it entirely. */
+static PVOID     g_zwQsi   = NULL;
+static PVOID     g_zwQsiEx = NULL;
+static PVOID     g_tr1, g_tr2, g_tr3, g_tr4;   /* trampolines - must stay alive */
 
 /* ------------------------------------------------------- string rewriting */
 
-static void Rewrite(unsigned char *buf, SIZE_T len)
+/* returns the number of replacements made (so a caller can log only the calls
+   that actually carried a spoofed string) */
+static int Rewrite(unsigned char *buf, SIZE_T len)
 {
-    int i;
-    if (!buf || !g_npairs) return;
+    int i, hits = 0;
+    if (!buf || !g_npairs) return 0;
     for (i = 0; i < g_npairs; i++) {
         unsigned char *p = buf;
         SIZE_T n = len;
@@ -71,9 +78,11 @@ static void Rewrite(unsigned char *buf, SIZE_T len)
                 memcmp(p, g_pairs[i].old, L) == 0) {
                 memcpy(p, g_pairs[i].new, L);
                 p += L; n -= L;
+                hits++;
             } else { p++; n--; }
         }
     }
+    return hits;
 }
 
 static void LogCall(ULONG cls, PVOID ret)
@@ -87,15 +96,25 @@ static void LogCall(ULONG cls, PVOID ret)
 
 static __declspec(thread) int t_inHook = 0;
 
+static void HexLog(const char *tag, BYTE *p, int n);
+
 static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
 {
     LONG st;
     if (t_inHook) return g_origQsi(cls, buf, len, retLen);   /* re-entrancy guard */
     t_inHook = 1;
     st = g_origQsi(cls, buf, len, retLen);
-    if (st == 0 && buf && len && cls >= 76 && cls <= 78) {
-        DllLog("qsi cls=%lu len=%lu", cls, len);
-        Rewrite((unsigned char *)buf, len);
+    if (st == 0 && buf && len) {
+        /* match on content, any class. Log the firmware class (76) plus any
+           call the pairs actually hit, so the log stays small (cls 79/102/182
+           are polled constantly by svchost and would swamp it). */
+        int hits = Rewrite((unsigned char *)buf, len);
+        if (cls == 76) {
+            LogCall(cls, __builtin_return_address(0));
+            HexLog("  buf:", (BYTE *)buf, 64);
+        } else if (hits) {
+            LogCall(cls, __builtin_return_address(0));
+        }
     }
     t_inHook = 0;
     return st;
@@ -108,11 +127,11 @@ static LONG WINAPI HookQsiEx(ULONG cls, PVOID inb, ULONG inl,
     if (t_inHook) return g_origQsiEx(cls, inb, inl, outb, outl, retLen);
     t_inHook = 1;
     st = g_origQsiEx(cls, inb, inl, outb, outl, retLen);
-    if (st == 0 && outb && outl && cls >= 76 && cls <= 78) {
+    if (st == 0 && outb && outl) {
         SIZE_T n = outl;
         if (retLen && *retLen && (SIZE_T)*retLen < n) n = *retLen;
-        DllLog("qsiex cls=%lu len=%lu", cls, (unsigned long)n);
-        Rewrite((unsigned char *)outb, n);
+        if (Rewrite((unsigned char *)outb, n))
+            DllLog("qsiex cls=%lu rewritten", cls);
     }
     t_inHook = 0;
     return st;
@@ -148,14 +167,16 @@ static void PatchModule(PVOID base)
             char *fname;
             if (names[i] & IMAGE_ORDINAL_FLAG64) continue;
             fname = (char *)((BYTE *)base + (DWORD)(names[i] & 0x7fffffff)) + 2;
-            if (g_origQsi && strcmp(fname, "NtQuerySystemInformation") == 0) {
+            if (g_origQsi && (strcmp(fname, "NtQuerySystemInformation") == 0 ||
+                              strcmp(fname, "ZwQuerySystemInformation") == 0)) {
                 if (iat[i] != (ULONGLONG)HookQsi) {
                     VirtualProtect(&iat[i], sizeof(ULONGLONG), PAGE_READWRITE, &oldprot);
                     iat[i] = (ULONGLONG)HookQsi;
                     VirtualProtect(&iat[i], sizeof(ULONGLONG), oldprot, &oldprot);
                     n1++;
                 }
-            } else if (g_origQsiEx && strcmp(fname, "NtQuerySystemInformationEx") == 0) {
+            } else if (g_origQsiEx && (strcmp(fname, "NtQuerySystemInformationEx") == 0 ||
+                                       strcmp(fname, "ZwQuerySystemInformationEx") == 0)) {
                 if (iat[i] != (ULONGLONG)HookQsiEx) {
                     VirtualProtect(&iat[i], sizeof(ULONGLONG), PAGE_READWRITE, &oldprot);
                     iat[i] = (ULONGLONG)HookQsiEx;
@@ -239,9 +260,12 @@ static BYTE *InstallInline(PVOID target, PVOID hook)
     t = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!t) return NULL;
     memcpy(t, fn, steal);                       /* stolen prologue */
-    t[steal] = 0x48; t[steal + 1] = 0xB8;       /* mov rax, fn+16 */
+    /* Jump back must NOT use rax: the stolen prologue sets eax to the SYSCALL
+       NUMBER, and clobbering eax would make the syscall below fail. Use r11
+       (volatile, not used by the stub). */
+    t[steal] = 0x49; t[steal + 1] = 0xBB;       /* mov r11, fn+16 */
     *(PVOID *)(t + steal + 2) = fn + steal;
-    t[steal + 10] = 0xFF; t[steal + 11] = 0xE0; /* jmp rax */
+    t[steal + 10] = 0x41; t[steal + 11] = 0xFF; t[steal + 12] = 0xE3; /* jmp r11 */
     if (!VirtualProtect(fn, steal, PAGE_EXECUTE_READWRITE, &old)) {
         VirtualFree(t, 0, MEM_RELEASE);
         return NULL;
@@ -253,20 +277,41 @@ static BYTE *InstallInline(PVOID target, PVOID hook)
     return t;                                   /* trampoline = new "original" */
 }
 
+static void HexLog(const char *tag, BYTE *p, int n)
+{
+    char buf[192];
+    int i;
+    buf[0] = 0;
+    for (i = 0; i < n && i < 24; i++) sprintf(buf + strlen(buf), "%02x ", p[i]);
+    DllLog("%s %s", tag, buf);
+}
+
 static void InstallInlineHooks(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-    PVOID t;
     if (!ntdll) return;
     if (g_origQsi) {
-        t = InstallInline((PVOID)g_origQsi, (PVOID)HookQsi);
-        if (t) { g_origQsi = (NtQsi_t)t; DllLog("inline hook installed: NtQuerySystemInformation"); }
-        else DllLog("inline hook FAILED: NtQuerySystemInformation");
+        BYTE *fn = (BYTE *)g_origQsi;
+        g_tr1 = InstallInline((PVOID)g_origQsi, (PVOID)HookQsi);
+        if (g_tr1) {
+            ULONG rl = 0;
+            BYTE probe[128];
+            LONG st;
+            g_origQsi = (NtQsi_t)g_tr1;              /* trampoline */
+            HexLog("fn bytes now:", fn, 16);
+            HexLog("trampoline  :", g_tr1, 28);
+            st = g_origQsi(5 /*SystemProcessInformation*/, probe, sizeof(probe), &rl);
+            DllLog("inline hook installed: Nt*Qsi (probe=0x%lx)", (unsigned long)st);
+        } else DllLog("inline hook FAILED: NtQuerySystemInformation");
     }
     if (g_origQsiEx) {
-        t = InstallInline((PVOID)g_origQsiEx, (PVOID)HookQsiEx);
-        if (t) { g_origQsiEx = (NtQsiEx_t)t; DllLog("inline hook installed: NtQuerySystemInformationEx"); }
+        g_tr2 = InstallInline((PVOID)g_origQsiEx, (PVOID)HookQsiEx);
+        if (g_tr2) g_origQsiEx = (NtQsiEx_t)g_tr2;
     }
+    if (g_zwQsi)   { g_tr3 = InstallInline(g_zwQsi,   (PVOID)HookQsi); }
+    if (g_zwQsiEx) { g_tr4 = InstallInline(g_zwQsiEx, (PVOID)HookQsiEx); }
+    DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d", g_tr1 != NULL, g_tr2 != NULL,
+           g_tr3 != NULL, g_tr4 != NULL);
 }
 
 static DWORD WINAPI PollThread(LPVOID arg)
@@ -331,8 +376,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         if (!ntdll) return TRUE;
         g_origQsi   = (NtQsi_t)GetProcAddress(ntdll, "NtQuerySystemInformation");
         g_origQsiEx = (NtQsiEx_t)GetProcAddress(ntdll, "NtQuerySystemInformationEx");
+        g_zwQsi     = (PVOID)GetProcAddress(ntdll, "ZwQuerySystemInformation");
+        g_zwQsiEx   = (PVOID)GetProcAddress(ntdll, "ZwQuerySystemInformationEx");
         LoadConfig();
-        /* InstallInlineHooks();  <-- disabled for the isolation test */
+        InstallInlineHooks();
         PatchAllModules();
         RegisterDllNotify();
         DllLog("DLL loaded into pid=%lu, pairs=%d, cimwin32alreadyloaded=%s",
