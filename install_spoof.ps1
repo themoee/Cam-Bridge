@@ -286,6 +286,35 @@ if (-not $NoRegistry) {
         Write-Host "Saved real registry identity to $backupFile (restored by -Remove)."
     }
     Invoke-ApplyRegistry
+
+    # Device ENUM sweep: the PnP tree stores the real disk / network / device
+    # names ("Amazon Elastic B...", "Amazon EC2 <type>") that device
+    # enumeration reports. Rewrite every string value matching the pairs; the
+    # ENUM hive is persistent, so this survives reboots (unlike HKLM\HARDWARE).
+    try {
+        $pairs = Get-Pairs
+        $stack = New-Object System.Collections.Stack
+        $stack.Push('HKLM:\SYSTEM\CurrentControlSet\Enum')
+        $nfix = 0
+        while ($stack.Count -gt 0) {
+            $k = $stack.Pop()
+            foreach ($sub in (Get-ChildItem $k -ErrorAction SilentlyContinue)) { $stack.Push($sub.PSPath) }
+            $item = Get-Item $k -ErrorAction SilentlyContinue
+            if ($item) {
+                foreach ($vn in $item.Property) {
+                    $v = (Get-ItemProperty -Path $k -Name $vn -ErrorAction SilentlyContinue).$vn
+                    if ($v -is [string] -and $v.Length -ge 4) {
+                        $nv = Use-Pairs $v $pairs
+                        if ($nv -ne $v) {
+                            Set-ItemProperty -Path $k -Name $vn -Value $nv
+                            $nfix++
+                        }
+                    }
+                }
+            }
+        }
+        if ($nfix -gt 0) { Write-Host "  Device ENUM: rewrote $nfix values" }
+    } catch { Write-Warning "ENUM sweep failed: $($_.Exception.Message)" }
 }
 
 # WMI may need a moment after Invoke-ApplyRegistry's Winmgmt restart before the

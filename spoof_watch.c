@@ -82,14 +82,14 @@ static int kill_hosts(void)
 
 static int is_target(const char *name)
 {
-    /* WmiPrvSE only - deliberately. Blanket svchost.exe injection bugchecked the
-       machine (0xEF CRITICAL_PROCESS_DIED - seen 3x on 2026-11-28), because a
-       few svchosts host critical services (DcomLaunch/RpcSs). WmiPrvSE is not
-       critical - if it ever died from us, WMI just respawns it.
-       The ONE svchost we DO still inject is the Winmgmt service host - see
-       is_wmg_host() - because WMI's BIOS/system strings are read from the raw
-       firmware table inside THAT process, not in WmiPrvSE. */
-    return _stricmp(name, "WmiPrvSE.exe") == 0;
+    /* WmiPrvSE (the WMI provider host) and LockDownBrowser.exe - the launcher
+       injects LDB through spoof_host anyway, and the watcher catching LDB's
+       self-relaunched children covers their registry reads too (the DLL now
+       rewrites matching registry values). Blanket svchost.exe injection
+       bugchecks the machine (0xEF) - only the Winmgmt host is touched, see
+       is_wmg_host(). */
+    return _stricmp(name, "WmiPrvSE.exe") == 0 ||
+           _stricmp(name, "LockDownBrowser.exe") == 0;
 }
 
 /* PID of the svchost hosting the Winmgmt (WMI) service. That process caches

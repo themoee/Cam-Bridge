@@ -211,6 +211,35 @@ static LONG WINAPI HookQvk(HANDLE key, PVOID valNameU, ULONG cls,
                            PVOID info, ULONG len, PULONG retLen)
 {
     LONG st = g_origQvk(key, valNameU, cls, info, len, retLen);
+    /* REWRITE: any string registry value whose data contains a pair gets it
+       faked in the caller's buffer. This is how LockDown Browser's own reads
+       of the device ENUM (disk / network / PnP names like "Amazon Elastic B..."
+       or "Amazon EC2 <type>") come back already disguised. Pure memory - no
+       file I/O here (loader-lock safe; see HookQsi). */
+    if (st == 0 && info && cls == 2 /*KEY_VALUE_PARTIAL_INFORMATION*/ && g_npairs) {
+        MY_KVPI *kv = (MY_KVPI *)info;
+        if (kv->Type == 1 /*REG_SZ*/ || kv->Type == 2 /*REG_EXPAND_SZ*/ ||
+            kv->Type == 7 /*REG_MULTI_SZ*/) {
+            int wlen = (int)(kv->DataLength / 2);
+            WCHAR *w = (WCHAR *)kv->Data;
+            int pi;
+            for (pi = 0; pi < g_npairs; pi++) {
+                int L = g_pairs[pi].len;
+                int k;
+                if (L < 4) continue;            /* skip short/generic pairs */
+                for (k = 0; k + L <= wlen; k++) {
+                    int m, ok = 1;
+                    for (m = 0; m < L; m++)
+                        if (w[k + m] != (WCHAR)(unsigned char)g_pairs[pi].old[m]) { ok = 0; break; }
+                    if (ok) {
+                        for (m = 0; m < L; m++)
+                            w[k + m] = (WCHAR)(unsigned char)g_pairs[pi].new[m];
+                        k += L - 1;
+                    }
+                }
+            }
+        }
+    }
     if (t_inHook || !valNameU) return st;
     {
         MY_US *n = (MY_US *)valNameU;

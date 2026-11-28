@@ -7,6 +7,11 @@ Amazon EC2=>Dell Inc.
 m7i-flex.large=>Latitude 5420
 m7i-flex=>Latitude
 
+# --- EC2 device strings (disk / network / PnP names) ---
+Amazon Elastic B=>Samsung SSD 980
+Amazon Elastic Network Adapter=>Intel(R) Ethernet Connection
+AWS NVMe Elastic Block Storage=>Samsung NVMe Controller
+
 # --- moise's laptop (test values, inert on the server) ---
 ASUSTeK COMPUTER INC.=>Dell Inc.
 ROG Zephyrus G14 GA403UV_GA403UV=>Latitude 5420
