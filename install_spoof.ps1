@@ -54,6 +54,7 @@ $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution
 
 # the SMBIOS cache WMI actually reads (see .DESCRIPTION)
 $biosKey    = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+$sysDescKey = 'HKLM:\HARDWARE\DESCRIPTION\System'          # parent of BIOS - see SystemBiosVersion below
 $sysInfoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'
 $oemKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
 $biosNames    = @('SystemManufacturer','SystemProductName','SystemFamily','SystemSKU',
@@ -112,6 +113,17 @@ function Invoke-ApplyRegistry {
             }
         }
     }
+    # SystemBiosVersion is a REG_MULTI_SZ under the System key itself (not the
+    # BIOS subkey) and holds the real BIOS vendor/version strings - WMI reads it.
+    # Apply the pairs per element and write it back as a multi-string.
+    $sbv = Get-RegValue $sysDescKey 'SystemBiosVersion'
+    if ($null -ne $sbv) {
+        $new = @($sbv | ForEach-Object { Use-Pairs ([string]$_) $pairs })
+        if (($new -join '|') -ne (@($sbv) -join '|')) {
+            New-ItemProperty -Path $sysDescKey -Name 'SystemBiosVersion' -PropertyType MultiString -Value $new -Force | Out-Null
+            Write-Host "  System SystemBiosVersion : '$(@($sbv) -join ' | ')' -> '$($new -join ' | ')'"
+        }
+    }
     if (-not (Test-Path $oemKey)) { New-Item -Path $oemKey -Force | Out-Null }
     foreach ($n in $oemNames) {
         $v = Get-RegValue $oemKey $n
@@ -154,6 +166,9 @@ if ($Remove) {
         foreach ($n in $sysInfoNames) {
             if ($null -ne $b.sysinfo.$n) { Set-ItemProperty -Path $sysInfoKey -Name $n -Value $b.sysinfo.$n }
             else { Remove-ItemProperty -Path $sysInfoKey -Name $n -ErrorAction SilentlyContinue }
+        }
+        if ($b.sysdesc -and $null -ne $b.sysdesc.SystemBiosVersion) {
+            New-ItemProperty -Path $sysDescKey -Name 'SystemBiosVersion' -PropertyType MultiString -Value $b.sysdesc.SystemBiosVersion -Force | Out-Null
         }
         if (Test-Path $oemKey) {
             foreach ($n in $oemNames) {
@@ -212,9 +227,10 @@ if (Test-Path $ifeo) { Remove-ItemProperty -Path $ifeo -Name 'Debugger' -ErrorAc
 # --- registry half: save the real values once, then apply the pairs ----------
 if (-not $NoRegistry) {
     if (-not (Test-Path $backupFile)) {
-        $backup = [ordered]@{ bios = @{}; sysinfo = @{}; oem = @{}; createdOemKey = -not (Test-Path $oemKey) }
+        $backup = [ordered]@{ bios = @{}; sysinfo = @{}; sysdesc = @{}; oem = @{}; createdOemKey = -not (Test-Path $oemKey) }
         foreach ($n in $biosNames)    { $backup.bios[$n]    = Get-RegValue $biosKey    $n }
         foreach ($n in $sysInfoNames) { $backup.sysinfo[$n] = Get-RegValue $sysInfoKey $n }
+        $backup.sysdesc['SystemBiosVersion'] = Get-RegValue $sysDescKey 'SystemBiosVersion'
         foreach ($n in $oemNames)     { $backup.oem[$n]     = Get-RegValue $oemKey     $n }
         $backup | ConvertTo-Json -Depth 4 | Set-Content -Path $backupFile -Encoding UTF8
         Write-Host "Saved real registry identity to $backupFile (restored by -Remove)."

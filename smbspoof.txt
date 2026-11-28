@@ -17,3 +17,8 @@ GA403UV.306=>1.19.0
 # listed after the longer pairs above so e.g. 'GA403UV.306' is replaced first
 ROG Zephyrus G14=>Latitude
 GA403UV=>0Y3WGG
+
+# fill-ins for the SystemBiosVersion REG_MULTI_SZ under HKLM\HARDWARE\DESCRIPTION\System
+# (registry-only; these strings are not in the firmware table, so inert for the DLL)
+_ASUS_ - 1072009=>Dell Inc.
+American Megatrends - 5001D=>Dell Inc.
