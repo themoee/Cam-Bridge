@@ -59,6 +59,7 @@ $biosKey    = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
 $sysDescKey = 'HKLM:\HARDWARE\DESCRIPTION\System'          # parent of BIOS - see SystemBiosVersion below
 $sysInfoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'
 $oemKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
+$hwCfgRoot  = 'HKLM:\SYSTEM\HardwareConfig'               # THE source cimwin32 reads (Current + GUID snapshots)
 $biosNames    = @('SystemManufacturer','SystemProductName','SystemFamily','SystemSKU',
                   'BaseBoardManufacturer','BaseBoardProduct','BIOSVendor','BIOSVersion','BIOSReleaseDate')
 $sysInfoNames = @('SystemManufacturer','SystemProductName')
@@ -126,6 +127,42 @@ function Invoke-ApplyRegistry {
             Write-Host "  System SystemBiosVersion : '$(@($sbv) -join ' | ')' -> '$($new -join ' | ')'"
         }
     }
+    # HKLM\SYSTEM\HardwareConfig - THE source WMI (cimwin32) actually reads
+    # (found 2026-11-28 after the HKLM\HARDWARE edits changed nothing). 'Current'
+    # plus a GUID snapshot key hold the full identity table; it persists across
+    # reboots, which is why the HKLM\HARDWARE-only disguise never showed in WMI.
+    foreach ($sub in (Get-ChildItem $hwCfgRoot -ErrorAction SilentlyContinue)) {
+        $k = $sub.PSPath
+        foreach ($n in ($biosNames + 'SystemVersion')) {
+            $v = Get-RegValue $k $n
+            if ($null -ne $v -and $v -is [string]) {
+                $nv = Use-Pairs $v $pairs
+                if ($nv -ne $v) {
+                    Set-ItemProperty -Path $k -Name $n -Value $nv
+                    Write-Host "  HardwareConfig $($sub.PSChildName) $n : '$v' -> '$nv'"
+                }
+            }
+        }
+        $sbv2 = Get-RegValue $k 'SystemBiosVersion'
+        if ($null -ne $sbv2) {
+            $new2 = @($sbv2 | ForEach-Object { Use-Pairs ([string]$_) $pairs })
+            if (($new2 -join '|') -ne (@($sbv2) -join '|')) {
+                New-ItemProperty -Path $k -Name 'SystemBiosVersion' -PropertyType MultiString -Value $new2 -Force | Out-Null
+                Write-Host "  HardwareConfig $($sub.PSChildName) SystemBiosVersion : '$(@($sbv2) -join ' | ')' -> '$($new2 -join ' | ')'"
+            }
+        }
+        # ComputerIds hold concatenated identity strings
+        $idsPath = "$k\ComputerIds"
+        if (Test-Path $idsPath) {
+            foreach ($vn in (Get-Item $idsPath).Property) {
+                $v = Get-RegValue $idsPath $vn
+                if ($null -ne $v -and $v -is [string]) {
+                    $nv = Use-Pairs $v $pairs
+                    if ($nv -ne $v) { Set-ItemProperty -Path $idsPath -Name $vn -Value $nv }
+                }
+            }
+        }
+    }
     if (-not (Test-Path $oemKey)) { New-Item -Path $oemKey -Force | Out-Null }
     foreach ($n in $oemNames) {
         $v = Get-RegValue $oemKey $n
@@ -146,6 +183,20 @@ if (-not $elev) { Write-Error 'Run this from an elevated PowerShell.'; exit 1 }
 
 if ($ApplyRegistry) {                    # companion task: redo the registry half only
     Invoke-ApplyRegistry
+    # boot verification - the whole point of the reboot test. WMI may still be
+    # finishing startup, so retry; then record what WMI now reports.
+    $res = @("=== boot verification $(Get-Date) ===")
+    for ($try = 1; $try -le 12; $try++) {
+        try {
+            $b = Get-CimInstance Win32_BIOS -ErrorAction Stop
+            $c = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+            $res += "Win32_BIOS         : $($b.Manufacturer) / $($b.SMBIOSBIOSVersion)"
+            $res += "Win32_ComputerSystem: $($c.Manufacturer) / $($c.Model)"
+            break
+        } catch { Start-Sleep -Seconds 5 }
+    }
+    if ($res.Count -eq 1) { $res += 'WMI did not respond during boot verification' }
+    $res | Set-Content -Path (Join-Path $PSScriptRoot 'boot_result.txt') -Encoding UTF8
     exit 0
 }
 

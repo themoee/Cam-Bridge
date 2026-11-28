@@ -101,7 +101,7 @@ static void HexLog(const char *tag, BYTE *p, int n);
 /* firmware-read tripwire: pure-memory counters bumped by the hook (NEVER file
    I/O there - cimwin32's loader-lock deadlock, see HookQsi). The poll thread
    dumps them when they change, so we can see whether a host reads RSMB at all. */
-static volatile LONG g_cls76 = 0, g_rsmb = 0;
+static volatile LONG g_cls76 = 0, g_rsmb = 0, g_hits = 0;
 
 static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
 {
@@ -111,9 +111,10 @@ static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
     st = g_origQsi(cls, buf, len, retLen);
     if (cls == 76) {                                          /* tripwire */
         InterlockedIncrement(&g_cls76);
+        /* 'RSMB' = 0x52534D42 -> LE bytes 'B','M','S','R' (see hex dumps) */
         if (buf && len >= 4 &&
-            ((unsigned char *)buf)[0]=='R' && ((unsigned char *)buf)[1]=='S' &&
-            ((unsigned char *)buf)[2]=='M' && ((unsigned char *)buf)[3]=='B')
+            ((unsigned char *)buf)[0]=='B' && ((unsigned char *)buf)[1]=='M' &&
+            ((unsigned char *)buf)[2]=='S' && ((unsigned char *)buf)[3]=='R')
             InterlockedIncrement(&g_rsmb);
     }
     if (st == 0 && buf && len) {
@@ -121,7 +122,8 @@ static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
            the firmware during its own DllMain (i.e. under the loader lock), and
            fopen() from the hook can deadlock the host - it then comes up alive
            but never answers WMI (the "deaf host" of 2026-11-28). Pure memory. */
-        Rewrite((unsigned char *)buf, len);
+        int h = Rewrite((unsigned char *)buf, len);
+        if (h) InterlockedIncrement(&g_hits);
     }
     t_inHook = 0;
     return st;
@@ -478,7 +480,7 @@ static DWORD WINAPI PollThread(LPVOID arg)
         Sleep(500);
         if (g_cls76 != last76 || g_rsmb != lastrsmb) {   /* tripwire dump */
             last76 = g_cls76; lastrsmb = g_rsmb;
-            DllLog("stats cls76=%ld rsmb=%ld pairs=%d", (long)g_cls76, (long)g_rsmb, g_npairs);
+            DllLog("stats cls76=%ld rsmb=%ld hits=%ld pairs=%d", (long)g_cls76, (long)g_rsmb, (long)g_hits, g_npairs);
         }
     }
     return 0;
