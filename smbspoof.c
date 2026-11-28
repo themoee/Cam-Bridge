@@ -98,12 +98,24 @@ static __declspec(thread) int t_inHook = 0;
 
 static void HexLog(const char *tag, BYTE *p, int n);
 
+/* firmware-read tripwire: pure-memory counters bumped by the hook (NEVER file
+   I/O there - cimwin32's loader-lock deadlock, see HookQsi). The poll thread
+   dumps them when they change, so we can see whether a host reads RSMB at all. */
+static volatile LONG g_cls76 = 0, g_rsmb = 0;
+
 static LONG WINAPI HookQsi(ULONG cls, PVOID buf, ULONG len, PULONG retLen)
 {
     LONG st;
     if (t_inHook) return g_origQsi(cls, buf, len, retLen);   /* re-entrancy guard */
     t_inHook = 1;
     st = g_origQsi(cls, buf, len, retLen);
+    if (cls == 76) {                                          /* tripwire */
+        InterlockedIncrement(&g_cls76);
+        if (buf && len >= 4 &&
+            ((unsigned char *)buf)[0]=='R' && ((unsigned char *)buf)[1]=='S' &&
+            ((unsigned char *)buf)[2]=='M' && ((unsigned char *)buf)[3]=='B')
+            InterlockedIncrement(&g_rsmb);
+    }
     if (st == 0 && buf && len) {
         /* match on content, any class. NO LOGGING in the hook: cimwin32 reads
            the firmware during its own DllMain (i.e. under the loader lock), and
@@ -459,8 +471,16 @@ static void InstallInlineHooks(void)
 
 static DWORD WINAPI PollThread(LPVOID arg)
 {
+    LONG last76 = -1, lastrsmb = -1;
     (void)arg;
-    for (;;) { PatchAllModules(); Sleep(250); }
+    for (;;) {
+        PatchAllModules();
+        Sleep(500);
+        if (g_cls76 != last76 || g_rsmb != lastrsmb) {   /* tripwire dump */
+            last76 = g_cls76; lastrsmb = g_rsmb;
+            DllLog("stats cls76=%ld rsmb=%ld pairs=%d", (long)g_cls76, (long)g_rsmb, g_npairs);
+        }
+    }
     return 0;
 }
 
