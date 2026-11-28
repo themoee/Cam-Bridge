@@ -151,18 +151,52 @@ static NtQvk_t g_origQvk;
 static PVOID  g_zwQvk;
 static PVOID  g_tr5, g_tr6;
 
+static int ContainsCI(const char *hay, const char *needle)
+{
+    size_t nl = strlen(needle), hl = strlen(hay), i, j;
+#define LC(c) (((c) >= 'A' && (c) <= 'Z') ? (c) - 'A' + 'a' : (c))
+    if (nl == 0 || hl < nl) return 0;
+    for (i = 0; i + nl <= hl; i++) {
+        int ok = 1;
+        for (j = 0; j < nl; j++)
+            if (LC(hay[i + j]) != LC(needle[j])) { ok = 0; break; }
+        if (ok) return 1;
+    }
+    return 0;
+#undef LC
+}
+
 static int InterestingName(const char *nm)
 {
-    return _stricmp(nm, "SystemBiosVersion") == 0 ||
-           _stricmp(nm, "BIOSVendor")         == 0 ||
-           _stricmp(nm, "BIOSVersion")        == 0 ||
-           _stricmp(nm, "SystemManufacturer") == 0 ||
-           _stricmp(nm, "SystemProductName")  == 0 ||
-           _stricmp(nm, "SystemFamily")       == 0 ||
-           _stricmp(nm, "SystemSKU")          == 0 ||
-           _stricmp(nm, "BaseBoardManufacturer") == 0 ||
-           _stricmp(nm, "BaseBoardProduct")   == 0 ||
-           _stricmp(nm, "Identifier")         == 0;
+    return _stricmp(nm, "Identifier") == 0 ||
+           ContainsCI(nm, "bios") || ContainsCI(nm, "manufactur") ||
+           ContainsCI(nm, "board") || ContainsCI(nm, "sku");
+    /* NOTE: no 'model'/'vendor'/'product'/'family' - they matched
+       ThreadingModel etc. on every COM activation and drowned the log
+       (and the machine) in fopen+NtQueryObject traffic. */
+}
+
+/* full key path of a registry handle, for the trace log */
+typedef LONG (WINAPI *NtQo_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+static void LogKeyPath(HANDLE key)
+{
+    static NtQo_t qo;
+    BYTE buf[1024];
+    ULONG rl = 0;
+    MY_US *name;
+    char path[256];
+    int i, l;
+    if (!qo) qo = (NtQo_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    if (!qo) return;
+    memset(buf, 0, sizeof(buf));
+    if (qo(key, 1 /*ObjectNameInformation*/, buf, sizeof(buf) - 2, &rl) != 0) return;
+    name = (MY_US *)buf;
+    if (!name->Length || !name->Buffer) return;
+    l = name->Length / 2;
+    if (l > 250) l = 250;
+    for (i = 0; i < l; i++) path[i] = (char)name->Buffer[i];
+    path[l] = 0;
+    DllLog("     key: %s", path);
 }
 
 static LONG WINAPI HookQvk(HANDLE key, PVOID valNameU, ULONG cls,
@@ -192,6 +226,50 @@ static LONG WINAPI HookQvk(HANDLE key, PVOID valNameU, ULONG cls,
                 }
                 t_inHook = 1;
                 DllLog("qvk %s = '%s'", nm, data);
+                LogKeyPath(key);
+                t_inHook = 0;
+            }
+        }
+    }
+    return st;
+}
+
+/* Batch registry reads (RegQueryMultipleValues) bypass NtQueryValueKey - hook
+   them too, or the provider's real source stays invisible. */
+typedef struct { MY_US ValueName; ULONG DataLength; ULONG DataOffset; ULONG Type; } MY_KVE;
+typedef LONG (WINAPI *NtQmvk_t)(HANDLE, PVOID, ULONG, PVOID, ULONG, PULONG);
+static NtQmvk_t g_origQmvk;
+static PVOID  g_zwQmvk;
+static PVOID  g_tr7, g_tr8;
+
+static LONG WINAPI HookQmvk(HANDLE key, PVOID entries, ULONG count,
+                            PVOID buf, ULONG buflen, PULONG retLen)
+{
+    LONG st = g_origQmvk(key, entries, count, buf, buflen, retLen);
+    if (t_inHook) return st;
+    {
+        MY_KVE *e = (MY_KVE *)entries;
+        ULONG k;
+        char nm[64];
+        int i, l;
+        for (k = 0; k < count && k < 16; k++) {
+            if (!e[k].ValueName.Length || !e[k].ValueName.Buffer) continue;
+            l = e[k].ValueName.Length / 2;
+            if (l > 60) l = 60;
+            for (i = 0; i < l; i++) nm[i] = (char)e[k].ValueName.Buffer[i];
+            nm[l] = 0;
+            if (InterestingName(nm)) {
+                char data[96]; data[0] = 0;
+                if (st == 0 && e[k].DataLength > 4 && (e[k].Type == 1 || e[k].Type == 7)) {
+                    int j = 0, maxd = e[k].DataLength / 2;
+                    WCHAR *w = (WCHAR *)((BYTE *)buf + e[k].DataOffset);
+                    if (maxd > 60) maxd = 60;
+                    for (; j < maxd && w[j]; j++) data[j] = (char)w[j];
+                    data[j] = 0;
+                }
+                t_inHook = 1;
+                DllLog("qmvk %s = '%s'", nm, data);
+                LogKeyPath(key);
                 t_inHook = 0;
             }
         }
@@ -376,8 +454,13 @@ static void InstallInlineHooks(void)
     g_zwQvk   = (PVOID)GetProcAddress(ntdll, "ZwQueryValueKey");
     if (g_origQvk) { g_tr5 = InstallInline((PVOID)g_origQvk, (PVOID)HookQvk); if (g_tr5) g_origQvk = (NtQvk_t)g_tr5; }
     if (g_zwQvk)   { g_tr6 = InstallInline(g_zwQvk, (PVOID)HookQvk); }
-    DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d qvk=%d zwqvk=%d", g_tr1 != NULL, g_tr2 != NULL,
-           g_tr3 != NULL, g_tr4 != NULL, g_tr5 != NULL, g_tr6 != NULL);
+    g_origQmvk = (NtQmvk_t)GetProcAddress(ntdll, "NtQueryMultipleValueKey");
+    g_zwQmvk   = (PVOID)GetProcAddress(ntdll, "ZwQueryMultipleValueKey");
+    if (g_origQmvk) { g_tr7 = InstallInline((PVOID)g_origQmvk, (PVOID)HookQmvk); if (g_tr7) g_origQmvk = (NtQmvk_t)g_tr7; }
+    if (g_zwQmvk)   { g_tr8 = InstallInline(g_zwQmvk, (PVOID)HookQmvk); }
+    DllLog("hooks: nt=%d ntex=%d zw=%d zwex=%d qvk=%d zwqvk=%d qmvk=%d zwqmvk=%d",
+           g_tr1 != NULL, g_tr2 != NULL, g_tr3 != NULL, g_tr4 != NULL,
+           g_tr5 != NULL, g_tr6 != NULL, g_tr7 != NULL, g_tr8 != NULL);
 }
 
 static DWORD WINAPI PollThread(LPVOID arg)
