@@ -12,3 +12,8 @@ ASUSTeK COMPUTER INC.=>Dell Inc.
 ROG Zephyrus G14 GA403UV_GA403UV=>Latitude 5420
 American Megatrends International, LLC.=>Dell Inc.
 GA403UV.306=>1.19.0
+
+# fill-ins for registry-only leftovers (SystemFamily / BaseBoardProduct);
+# listed after the longer pairs above so e.g. 'GA403UV.306' is replaced first
+ROG Zephyrus G14=>Latitude
+GA403UV=>0Y3WGG

@@ -75,24 +75,24 @@ $oemKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
 $winNtKey   = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 
 $biosNames    = @('SystemManufacturer','SystemProductName','SystemFamily','SystemSKU',
-                  'BaseBoardManufacturer','BaseBoardProduct','BIOSVersion','BIOSReleaseDate')
+                  'BaseBoardManufacturer','BaseBoardProduct','BIOSVendor','BIOSVersion','BIOSReleaseDate')
 $sysInfoNames = @('SystemManufacturer','SystemProductName')
 $oemNames     = @('Manufacturer','Model')
 $agentServices = @('AmazonSSMAgent','AWSLiteAgent','Ec2Config','EC2Launch','AmazonCloudWatchAgent')
 
 $profiles = @{
     dell = @{
-        bios    = @{ SystemManufacturer='Dell Inc.'; SystemProductName='Latitude 5420'; SystemFamily='Latitude'; SystemSKU='Latitude 5420'; BaseBoardManufacturer='Dell Inc.'; BaseBoardProduct='0Y3WGG'; BIOSVersion='1.19.0'; BIOSReleaseDate='10/12/2023' }
+        bios    = @{ SystemManufacturer='Dell Inc.'; SystemProductName='Latitude 5420'; SystemFamily='Latitude'; SystemSKU='Latitude 5420'; BaseBoardManufacturer='Dell Inc.'; BaseBoardProduct='0Y3WGG'; BIOSVendor='Dell Inc.'; BIOSVersion='1.19.0'; BIOSReleaseDate='10/12/2023' }
         sysinfo = @{ SystemManufacturer='Dell Inc.'; SystemProductName='Latitude 5420' }
         oem     = @{ Manufacturer='Dell Inc.'; Model='Latitude 5420' }
     }
     hp = @{
-        bios    = @{ SystemManufacturer='HP'; SystemProductName='HP ProBook 450 G8 Notebook PC'; SystemFamily='103C_5336KV HP ProBook'; SystemSKU='2A1E9EA#ABU'; BaseBoardManufacturer='HP'; BaseBoardProduct='87F9'; BIOSVersion='S70 Ver. 01.05.00'; BIOSReleaseDate='05/03/2021' }
+        bios    = @{ SystemManufacturer='HP'; SystemProductName='HP ProBook 450 G8 Notebook PC'; SystemFamily='103C_5336KV HP ProBook'; SystemSKU='2A1E9EA#ABU'; BaseBoardManufacturer='HP'; BaseBoardProduct='87F9'; BIOSVendor='HP'; BIOSVersion='S70 Ver. 01.05.00'; BIOSReleaseDate='05/03/2021' }
         sysinfo = @{ SystemManufacturer='HP'; SystemProductName='HP ProBook 450 G8 Notebook PC' }
         oem     = @{ Manufacturer='HP'; Model='HP ProBook 450 G8' }
     }
     lenovo = @{
-        bios    = @{ SystemManufacturer='LENOVO'; SystemProductName='20N2S1X900'; SystemFamily='ThinkPad T490'; SystemSKU='LENOVO_MT_20N2_BU_Think'; BaseBoardManufacturer='LENOVO'; BaseBoardProduct='20N2S1X900'; BIOSVersion='N23ET58W (1.33 )'; BIOSReleaseDate='07/08/2021' }
+        bios    = @{ SystemManufacturer='LENOVO'; SystemProductName='20N2S1X900'; SystemFamily='ThinkPad T490'; SystemSKU='LENOVO_MT_20N2_BU_Think'; BaseBoardManufacturer='LENOVO'; BaseBoardProduct='20N2S1X900'; BIOSVendor='LENOVO'; BIOSVersion='N23ET58W (1.33 )'; BIOSReleaseDate='07/08/2021' }
         sysinfo = @{ SystemManufacturer='LENOVO'; SystemProductName='20N2S1X900' }
         oem     = @{ Manufacturer='LENOVO'; Model='ThinkPad T490' }
     }

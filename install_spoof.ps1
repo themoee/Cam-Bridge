@@ -57,7 +57,7 @@ $biosKey    = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
 $sysInfoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'
 $oemKey     = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OEMInformation'
 $biosNames    = @('SystemManufacturer','SystemProductName','SystemFamily','SystemSKU',
-                  'BaseBoardManufacturer','BaseBoardProduct','BIOSVersion','BIOSReleaseDate')
+                  'BaseBoardManufacturer','BaseBoardProduct','BIOSVendor','BIOSVersion','BIOSReleaseDate')
 $sysInfoNames = @('SystemManufacturer','SystemProductName')
 $oemNames     = @('Manufacturer','Model')
 $oemSrc       = @{ Manufacturer = 'SystemManufacturer'; Model = 'SystemProductName' }
