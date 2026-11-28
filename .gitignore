@@ -25,3 +25,4 @@ disguise_backup.json
 # elevated agent scratch dir
 .elevated/
 boot_result.txt
+recovery_result.txt
