@@ -232,6 +232,19 @@ foreach ($f in 'spoof_watch.exe', 'spoof_host.exe', 'smbspoof.txt') {
 # (bInheritHandles=TRUE), so Winmgmt's activation of its provider host binds.
 New-Item -Path $ifeo -Force | Out-Null
 New-ItemProperty -Path $ifeo -Name 'Debugger' -Value "$dest\spoof_host.exe" -PropertyType String -Force | Out-Null
+# spoof_host runs as NETWORK SERVICE (WmiPrvSE's identity) and must lift/restore
+# the Debugger value around its CreateProcess, or it recurses into itself and the
+# provider host never starts (that is what "IFEO breaks WMI COM activation"
+# actually was). Grant NETWORK SERVICE full control on this one key.
+try {
+    $rk  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\WmiPrvSE.exe', $true)
+    $acl = $rk.GetAccessControl()
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+        'NETWORK SERVICE', 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+    $rk.SetAccessControl($acl)
+    $rk.Close()
+} catch { Write-Warning "could not grant NETWORK SERVICE write on the IFEO key: $($_.Exception.Message)" }
 
 # --- registry half: save the real values once, then apply the pairs ----------
 if (-not $NoRegistry) {
