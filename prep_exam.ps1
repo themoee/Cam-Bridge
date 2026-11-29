@@ -122,18 +122,49 @@ if (Test-Path $dump) {
 
 # ------------------------------------------------------------- 6. LDB test
 Write-Host '=== status ===' -ForegroundColor Cyan
-try {
-    $b = Get-CimInstance Win32_ComputerSystem
-    Write-Host "  WMI reports: $($b.Manufacturer) / $($b.Model)"
-} catch { Write-Warning "WMI query failed: $($_.Exception.Message)" }
+# install_spoof restarts Winmgmt, and the fresh WmiPrvSE only reports the
+# faked identity once the watcher has injected + heap-patched it. If we launch
+# LDB before that, its very first WMI query sees "Amazon EC2 / m7i-flex.large"
+# (seen 2026-11-29) - so WAIT until the disguise actually shows.
+$okWmi = $false
+for ($i = 0; $i -lt 20; $i++) {
+    try {
+        $b = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        if ($b.Manufacturer -match 'Dell') {
+            Write-Host "  WMI reports: $($b.Manufacturer) / $($b.Model)  (ready after ~$($i * 2)s)"
+            $okWmi = $true
+            break
+        }
+        Write-Host "  WMI still reports: $($b.Manufacturer) / $($b.Model) - waiting for the watcher ..."
+    } catch { }
+    Start-Sleep -Seconds 2
+}
+if (-not $okWmi) {
+    Write-Warning 'WMI is still reporting the REAL identity after 40s - LDB WILL likely flag the VM.'
+    Write-Warning 'Check C:\ProgramData\CamBridge\spoof_watch.log and smbspoof.log, then re-run prep.'
+}
+
+# spoof_host.exe is the race-free launcher (injects smbspoof at creation).
+# If its install copy failed (file held), restore it - otherwise LDB starts
+# un-injected and the VM check can run first (seen 2026-11-29).
+$sh = 'C:\ProgramData\CamBridge\spoof_host.exe'
+if (-not (Test-Path $sh)) {
+    Write-Warning 'spoof_host.exe missing from ProgramData - restoring it from the repo.'
+    Copy-Item (Join-Path $repo 'spoof_host.exe') $sh -Force
+}
+
 Write-Host '  After LDB starts, check C:\ProgramData\CamBridge\smbspoof.log for'
 Write-Host '  "hidefiles=1" and "file hooks: ntcf=1 ntof=1 zwcf=1 zwof=1" (LDB process).'
 
 if (-not $NoLDB) {
-    Write-Host '=== relaunching LockDown Browser (spoofed, SESSIONNAME=Console) ===' -ForegroundColor Cyan
-    Get-Process LockDownBrowser, 'LockDown Browser' -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Seconds 2
-    & (Join-Path $repo 'start_lockdown.ps1')
+    if (-not $okWmi) {
+        Write-Warning 'Skipping the LDB launch: WMI still shows the real identity - fix that first.'
+    } else {
+        Write-Host '=== relaunching LockDown Browser (spoofed, SESSIONNAME=Console) ===' -ForegroundColor Cyan
+        Get-Process LockDownBrowser, 'LockDown Browser' -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Seconds 2
+        & (Join-Path $repo 'start_lockdown.ps1')
+    }
 } else {
     Write-Host 'LDB not launched (-NoLDB). Start it later with:  .\start_lockdown.ps1'
 }

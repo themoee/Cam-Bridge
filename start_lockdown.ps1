@@ -59,6 +59,8 @@ if (Test-Path $spoofHost) {
     Write-Host "  ($Path)"
     Start-Process -FilePath $spoofHost -ArgumentList "`"$Path`""
 } else {
+    Write-Warning 'spoof_host.exe NOT found - starting LockDown Browser WITHOUT at-launch injection.'
+    Write-Warning 'The watcher may inject it later, but the VM-check race is likely lost. Run .\install_spoof.ps1 again.'
     Write-Host "Starting LockDown Browser with SESSIONNAME=Console ..."
     Write-Host "  ($Path)"
     Start-Process -FilePath $Path

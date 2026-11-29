@@ -237,8 +237,11 @@ if ($Remove) {
     exit 0
 }
 
-# stop anything that currently holds the files (watcher + provider hosts)
-Get-Process spoof_watch, WmiPrvSE -ErrorAction SilentlyContinue | Stop-Process -Force
+# stop anything that currently holds the files (watcher + provider hosts).
+# spoof_host too: a lingering instance holds the file, the copy below then
+# fails, and start_lockdown.ps1 silently launches LDB WITHOUT the at-launch
+# injection - which loses the VM-check race (seen 2026-11-29).
+Get-Process spoof_watch, spoof_host, WmiPrvSE -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 600
 
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
