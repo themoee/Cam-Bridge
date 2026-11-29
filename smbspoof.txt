@@ -38,6 +38,13 @@ awsnvme.sys=>partmgr.sys
 AmazonSSMAgent=>DellSSMAgent
 AWSLiteAgent=>DellLiteAgt
 
+# --- GPU: the EC2 box has no GPU, so Windows runs the Basic Display/WARP
+#     software renderer - a classic VM tell. Give it an Intel name wherever
+#     the string appears (Win32_VideoController via WMI/heap, ENUM values,
+#     registry). Padded to the old length automatically for in-place patches. ---
+Microsoft Basic Display Adapter=>Intel(R) UHD Graphics 620
+Microsoft Basic Render Driver=>Intel(R) UHD Graphics 620
+
 # --- moise's laptop (test values, inert on the server) ---
 ASUSTeK COMPUTER INC.=>Dell Inc.
 ROG Zephyrus G14 GA403UV_GA403UV=>Latitude 5420
