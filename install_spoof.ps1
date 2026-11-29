@@ -270,7 +270,9 @@ foreach ($f in 'spoof_watch.exe', 'spoof_host.exe', 'smbspoof.txt') {
             break
         } catch { Start-Sleep -Milliseconds 400 }
     }
-    if (-not $ok) {
+    if (-not (Test-Path $srcF)) {
+        Write-Warning "source $f is MISSING from the repo checkout - run: git checkout -- $f"
+    } elseif (-not $ok) {
         Write-Warning "could not update $f - still held by a running process"
     } elseif ((Get-Item $dstF).Length -ne (Get-Item $srcF).Length) {
         Write-Warning "$f appears stale after copy (size mismatch)"

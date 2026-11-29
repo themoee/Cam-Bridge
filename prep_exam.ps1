@@ -145,12 +145,22 @@ if (-not $okWmi) {
 }
 
 # spoof_host.exe is the race-free launcher (injects smbspoof at creation).
-# If its install copy failed (file held), restore it - otherwise LDB starts
-# un-injected and the VM check can run first (seen 2026-11-29).
-$sh = 'C:\ProgramData\CamBridge\spoof_host.exe'
-if (-not (Test-Path $sh)) {
+# If its install copy failed (file held OR the repo copy is locally deleted -
+# git pull never restores a local deletion, seen 2026-11-29), fix it here,
+# or LDB starts un-injected and the VM check can run first.
+$sh    = 'C:\ProgramData\CamBridge\spoof_host.exe'
+$repoSh = Join-Path $repo 'spoof_host.exe'
+if (-not (Test-Path $repoSh)) {
+    Write-Warning 'spoof_host.exe missing from the repo checkout - restoring via git ...'
+    git -C $repo checkout -- spoof_host.exe 2>$null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "git checkout failed: $LASTEXITCODE" }
+}
+if (-not (Test-Path $sh) -and (Test-Path $repoSh)) {
     Write-Warning 'spoof_host.exe missing from ProgramData - restoring it from the repo.'
-    Copy-Item (Join-Path $repo 'spoof_host.exe') $sh -Force
+    Copy-Item $repoSh $sh -Force
+}
+if (-not (Test-Path $sh)) {
+    Write-Warning 'spoof_host.exe STILL missing - LDB would launch un-injected.'
 }
 
 Write-Host '  After LDB starts, check C:\ProgramData\CamBridge\smbspoof.log for'
@@ -159,6 +169,8 @@ Write-Host '  "hidefiles=1" and "file hooks: ntcf=1 ntof=1 zwcf=1 zwof=1" (LDB p
 if (-not $NoLDB) {
     if (-not $okWmi) {
         Write-Warning 'Skipping the LDB launch: WMI still shows the real identity - fix that first.'
+    } elseif (-not (Test-Path $sh)) {
+        Write-Warning 'Skipping the LDB launch: spoof_host.exe is missing - LDB would start un-injected.'
     } else {
         Write-Host '=== relaunching LockDown Browser (spoofed, SESSIONNAME=Console) ===' -ForegroundColor Cyan
         Get-Process LockDownBrowser, 'LockDown Browser' -ErrorAction SilentlyContinue | Stop-Process -Force
