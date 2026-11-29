@@ -21,6 +21,7 @@ smbios_real.txt
 smbios_spoofed.txt
 spoof_backup.json
 disguise_backup.json
+hardening_backup.json
 
 # elevated agent scratch dir
 .elevated/
