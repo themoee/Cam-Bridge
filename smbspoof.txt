@@ -6,6 +6,9 @@
 Amazon EC2=>Dell Inc.
 m7i-flex.large=>Latitude 5420
 m7i-flex=>Latitude
+# g4dn.2xlarge (the GPU box) - 'Latitude 5420' is exactly 13 chars, same
+# as 'g4dn.2xlarge', so the in-place patchers keep their lengths
+g4dn.2xlarge=>Latitude 5420
 
 # --- EC2 device strings (disk / network / PnP names) ---
 Amazon Elastic B=>Samsung SSD 980
@@ -19,6 +22,7 @@ Amazon_Elastic_B=>Samsung_SSD_980
 AMAZON_EC2=>Dell Inc. 
 Amazon_EC2=>Dell Inc. 
 M7I-FLEX.LARGE=>LATITUDE 5420
+G4DN.2XLARGE=>LATITUDE 5420
 VEN_1D0F=>VEN_8086
 
 # underscore variants - device INSTANCE paths / key names (PNPDeviceID) use
@@ -44,6 +48,12 @@ AWSLiteAgent=>DellLiteAgt
 #     registry). Padded to the old length automatically for in-place patches. ---
 Microsoft Basic Display Adapter=>Intel(R) UHD Graphics 620
 Microsoft Basic Render Driver=>Intel(R) UHD Graphics 620
+
+# on the g4dn GPU box the video card reports as 'NVIDIA Tesla T4' (WMI,
+# dxgi, ENUM) - a datacenter card. Swap for a plausible consumer card.
+# Both strings are 15/8 chars, so the in-place patchers keep their lengths.
+NVIDIA Tesla T4=>NVIDIA GTX 1660
+Tesla T4=>GTX 1660
 
 # --- moise's laptop (test values, inert on the server) ---
 ASUSTeK COMPUTER INC.=>Dell Inc.

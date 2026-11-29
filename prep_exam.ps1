@@ -31,7 +31,12 @@
 param(
     [Parameter()][switch]$Revert,
     [Parameter()][switch]$NoPull,
-    [Parameter()][switch]$NoLDB
+    [Parameter()][switch]$NoLDB,
+    # The SSM agent is what carries SSM-tunnel VNC access - disabling it
+    # locked us out of the m7i box on 2026-11-29. Default now KEEPS SSM
+    # running (the smbspoof pairs still rename it in values/heaps); pass
+    # -DisableSsm only for the final exam run if you don't need the tunnel.
+    [Parameter()][switch]$DisableSsm
 )
 
 $ErrorActionPreference = 'Stop'
@@ -97,7 +102,9 @@ Write-Host '=== install_spoof.ps1 (watcher + DLL + registry + ENUM sweep) ===' -
 # ------------------------------------------- 3. disable Amazon-named services
 Write-Host '=== hiding Amazon-named services ===' -ForegroundColor Cyan
 $awsSvcs = Get-Service |
-    Where-Object { $_.Name -match '^(Amazon|AWS)' -or $_.DisplayName -match 'Amazon' }
+    Where-Object { $_.Name -match '^(Amazon|AWS)' -or $_.DisplayName -match 'Amazon' } |
+    Where-Object { $DisableSsm -or $_.Name -ne 'AmazonSSMAgent' }   # keep SSM = keep our tunnel
+if (-not $DisableSsm) { Write-Host '  (AmazonSSMAgent left RUNNING - it carries the SSM tunnel; use -DisableSsm for the exam)' }
 $state = @{ services = [ordered]@{}; dns = $null }
 foreach ($s in $awsSvcs) {
     try {
