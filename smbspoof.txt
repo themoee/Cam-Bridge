@@ -27,6 +27,17 @@ Amazon_Elastic_B=>Samsung_SSD_980
 Amazon_Elastic_Network=>Intel_R__Ethernet
 AWS_NVMe_Elastic=>Samsung_NVMe
 
+# --- kernel driver names (ldb2.csv ProcMon trace: LDB opened
+#     C:\Windows\System32\drivers\ena.sys 40x - it sweeps the loaded-driver
+#     list, which comes back through NtQuerySystemInformation(SystemModule-
+#     Information) and lands in our existing content rewrite) ---
+ena.sys=>e1d.sys
+awsnvme.sys=>partmgr.sys
+
+# --- AWS service names (Win32_SystemDriver / registry value data / heap) ---
+AmazonSSMAgent=>DellSSMAgent
+AWSLiteAgent=>DellLiteAgt
+
 # --- moise's laptop (test values, inert on the server) ---
 ASUSTeK COMPUTER INC.=>Dell Inc.
 ROG Zephyrus G14 GA403UV_GA403UV=>Latitude 5420

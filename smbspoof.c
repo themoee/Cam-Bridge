@@ -591,6 +591,90 @@ static void InstallCmHooks(void)
     g_cmDone = 1;    /* logging happens in the poll thread (loader-lock safety) */
 }
 
+/* ---------------- VM/cloud driver-FILE hiding ----------------
+   The 2nd ProcMon trace (ldb2.csv, 2026-11-28) shows LockDownBrowser.exe
+   opening C:\Windows\System32\drivers\ena.sys (Amazon EC2 network driver)
+   40 times: it sweeps the loaded-driver list AND probes driver files. The
+   smbspoof.txt pairs rename ena/awsnvme inside enumerations (SystemModule-
+   Information lands in the NtQsi content rewrite), but a hardcoded
+   CreateFile("...ena.sys") probe would still succeed - so make the open
+   itself fail with STATUS_OBJECT_NAME_NOT_FOUND, exactly like a plain
+   desktop that never had the driver.
+
+   Gated to LockDownBrowser.exe hosts ONLY: smbspoof also lives inside
+   WmiPrvSE/Winmgmt, and faking file-opens there could starve WMI of driver
+   info (the blanket-svchost lesson: touch only what LDB touches). */
+
+typedef struct { ULONG Length; HANDLE RootDirectory; MY_US *ObjectName;
+                 ULONG Attributes; PVOID Sd, Sqs; } MY_OA;
+typedef struct { volatile LONG Status; PVOID Information; } MY_IOSB;
+typedef LONG (WINAPI *NtCf_t)(PHANDLE, ULONG, MY_OA*, MY_IOSB*, PVOID,
+                             ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef LONG (WINAPI *NtOf_t)(PHANDLE, ULONG, MY_OA*, MY_IOSB*, ULONG, ULONG);
+static NtCf_t g_origCf;
+static NtOf_t g_origOf;
+static PVOID g_zwCf, g_zwOf, g_tr15, g_tr16, g_tr17, g_tr18;
+static int   g_hideFiles = 0;   /* set in DllMain when host is LockDownBrowser.exe */
+#define STATUS_OBJ_NAME_NOT_FOUND 0xC0000034L
+
+/* case-insensitive wide substring search (no CRT locale games) */
+static int WFindCI(const WCHAR *hay, int hn, const WCHAR *nd, int nl)
+{
+    int i, j;
+    if (nl <= 0 || hn < nl) return 0;
+    for (i = 0; i + nl <= hn; i++) {
+        int ok = 1;
+        for (j = 0; j < nl; j++) {
+            WCHAR a = hay[i + j], b = nd[j];
+            if (a >= 'A' && a <= 'Z') a = a - 'A' + 'a';
+            if (b >= 'A' && b <= 'Z') b = b - 'A' + 'a';
+            if (a != b) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+static int HideThisFile(MY_OA *oa)
+{
+    WCHAR low[512];
+    MY_US *n;
+    int i, l;
+    if (!oa || !oa->ObjectName) return 0;
+    n = oa->ObjectName;
+    if (!n->Buffer || n->Length < 8) return 0;
+    l = (int)(n->Length / 2);
+    if (l > 500) l = 500;
+    for (i = 0; i < l; i++) low[i] = n->Buffer[i];
+    low[l] = 0;
+    return WFindCI(low, l, L"ena.sys", 7)          ||
+           WFindCI(low, l, L"awsnvme.sys", 11)     ||
+           WFindCI(low, l, L"amazonssmagent", 14)  ||
+           WFindCI(low, l, L"awsliteagent", 12);
+}
+
+static LONG WINAPI HookCreateFile(PHANDLE fh, ULONG access, MY_OA *oa,
+                                  MY_IOSB *iosb, PVOID asz, ULONG fattr,
+                                  ULONG share, ULONG disp, ULONG opts,
+                                  PVOID ea, ULONG ealen)
+{
+    if (g_hideFiles && !t_inHook && HideThisFile(oa)) {
+        if (iosb) { iosb->Status = STATUS_OBJ_NAME_NOT_FOUND; iosb->Information = NULL; }
+        return STATUS_OBJ_NAME_NOT_FOUND;   /* caller sees: file does not exist */
+    }
+    return g_origCf(fh, access, oa, iosb, asz, fattr, share, disp, opts, ea, ealen);
+}
+
+static LONG WINAPI HookOpenFile(PHANDLE fh, ULONG access, MY_OA *oa,
+                                MY_IOSB *iosb, ULONG share, ULONG opts)
+{
+    if (g_hideFiles && !t_inHook && HideThisFile(oa)) {
+        if (iosb) { iosb->Status = STATUS_OBJ_NAME_NOT_FOUND; iosb->Information = NULL; }
+        return STATUS_OBJ_NAME_NOT_FOUND;
+    }
+    return g_origOf(fh, access, oa, iosb, share, opts);
+}
+
 static void InstallInlineHooks(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -628,6 +712,20 @@ static void InstallInlineHooks(void)
            g_tr1 != NULL, g_tr2 != NULL, g_tr3 != NULL, g_tr4 != NULL,
            g_tr5 != NULL, g_tr6 != NULL, g_tr7 != NULL, g_tr8 != NULL);
     InstallCmHooks();          /* if cfgmgr32/setupapi are already loaded */
+    /* driver-file hiding - only armed in LockDownBrowser.exe hosts, so the
+       WMI svchosts keep their normal view of the world */
+    if (g_hideFiles) {
+        g_origCf = (NtCf_t)GetProcAddress(ntdll, "NtCreateFile");
+        g_origOf = (NtOf_t)GetProcAddress(ntdll, "NtOpenFile");
+        g_zwCf   = (PVOID)GetProcAddress(ntdll, "ZwCreateFile");
+        g_zwOf   = (PVOID)GetProcAddress(ntdll, "ZwOpenFile");
+        if (g_origCf) { g_tr15 = InstallInline((PVOID)g_origCf, (PVOID)HookCreateFile); if (g_tr15) g_origCf = (NtCf_t)g_tr15; }
+        if (g_origOf) { g_tr16 = InstallInline((PVOID)g_origOf,  (PVOID)HookOpenFile);  if (g_tr16) g_origOf  = (NtOf_t)g_tr16; }
+        if (g_zwCf)   { g_tr17 = InstallInline(g_zwCf, (PVOID)HookCreateFile); }
+        if (g_zwOf)   { g_tr18 = InstallInline(g_zwOf, (PVOID)HookOpenFile); }
+        DllLog("file hooks: ntcf=%d ntof=%d zwcf=%d zwof=%d",
+               g_tr15 != NULL, g_tr16 != NULL, g_tr17 != NULL, g_tr18 != NULL);
+    }
 }
 
 static DWORD WINAPI PollThread(LPVOID arg)
@@ -701,6 +799,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     HMODULE ntdll;
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        char exe[MAX_PATH];
+        DWORD el;
         g_self = (HMODULE)hinst;
         DisableThreadLibraryCalls(hinst);
         ntdll = GetModuleHandleA("ntdll.dll");
@@ -709,12 +809,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         g_origQsiEx = (NtQsiEx_t)GetProcAddress(ntdll, "NtQuerySystemInformationEx");
         g_zwQsi     = (PVOID)GetProcAddress(ntdll, "ZwQuerySystemInformation");
         g_zwQsiEx   = (PVOID)GetProcAddress(ntdll, "ZwQuerySystemInformationEx");
+        /* the file-hiding hooks must NOT run in the WMI hosts - LDB only */
+        el = GetModuleFileNameA(NULL, exe, MAX_PATH);
+        g_hideFiles = (el > 0 && ContainsCI(exe, "LockDownBrowser")) ? 1 : 0;
         LoadConfig();
         InstallInlineHooks();
         PatchAllModules();
         RegisterDllNotify();
-        DllLog("DLL loaded into pid=%lu, pairs=%d, cimwin32alreadyloaded=%s",
-               (unsigned long)GetCurrentProcessId(), g_npairs,
+        DllLog("DLL loaded into pid=%lu, pairs=%d, hidefiles=%d, cimwin32alreadyloaded=%s",
+               (unsigned long)GetCurrentProcessId(), g_npairs, g_hideFiles,
                GetModuleHandleA("cimwin32.dll") ? "yes" : "no");
         CreateThread(NULL, 0, PollThread, NULL, 0, NULL);
     }
