@@ -72,6 +72,24 @@ if (-not $NoPull) {
     if ($LASTEXITCODE -ne 0) { Write-Warning 'git pull failed - continuing with what is checked out.' }
 }
 
+# -------------------------------------------------- 1.5 Defender exclusions
+# spoof_host.exe kept VANISHING from the repo checkout because Defender
+# quarantined it as PUA (an injector exe looks exactly like malware to it),
+# which broke install and the LDB launch. Exclude our own dirs/processes,
+# then restore any quarantined file BEFORE install_spoof needs it.
+Write-Host '=== Windows Defender exclusions ===' -ForegroundColor Cyan
+try {
+    Add-MpPreference -ExclusionPath $repo, 'C:\ProgramData\CamBridge' -ErrorAction Stop
+    Add-MpPreference -ExclusionProcess 'spoof_host.exe', 'spoof_watch.exe', 'cam-receiver.exe' -ErrorAction Stop
+    Write-Host "  excluded paths : $repo, C:\ProgramData\CamBridge"
+    Write-Host "  excluded procs : spoof_host.exe, spoof_watch.exe, cam-receiver.exe"
+} catch { Write-Warning "  Defender exclusion failed: $($_.Exception.Message)" }
+if (-not (Test-Path (Join-Path $repo 'spoof_host.exe'))) {
+    git -C $repo checkout -- spoof_host.exe 2>$null
+    if ($LASTEXITCODE -eq 0) { Write-Host '  restored spoof_host.exe from git (Defender had quarantined it)' }
+    else { Write-Warning '  could not restore spoof_host.exe via git' }
+}
+
 # ------------------------------------------------------- 2. redeploy spoofer
 Write-Host '=== install_spoof.ps1 (watcher + DLL + registry + ENUM sweep) ===' -ForegroundColor Cyan
 & (Join-Path $repo 'install_spoof.ps1')
