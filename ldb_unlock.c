@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <share.h>
 #include <string.h>
 
 static FILE *g_log;
@@ -80,8 +81,92 @@ static HWND FindLdbWindow(int verbose)
     return best;
 }
 
-int main(void)
+/* stealth mode (-stealth): while LDB is running, mark every OTHER visible
+ * top-level window as WS_EX_TOOLWINDOW. Tool windows don't appear in the
+ * taskbar, Alt+Tab, or app enumerations - which is exactly the list LDB
+ * shows in its "close the following applications" dialog - but they stay
+ * visible on screen and clickable. When LDB closes (window gone) the
+ * original styles are restored.
+ *
+ * Skips: LDB itself, explorer.exe/dwm.exe (shell), and our own console. */
+typedef struct { HWND w; LONG_PTR ex; } Saved;
+static Saved g_saved[256];
+static int   g_savedN = 0;
+static int   g_stealth = 0;
+
+static void L(const char *fmt, ...); /* fwd */
+
+/* image-name check helper shared by both uses */
+static int ProcNameIs(HWND w, const char *a, const char *b, const char *c)
 {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (!pid) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    char name[MAX_PATH];
+    DWORD sz = sizeof name;
+    int ok = QueryFullProcessImageNameA(h, 0, name, &sz);
+    CloseHandle(h);
+    if (!ok) return 0;
+    const char *base = name + strlen(name);
+    while (base > name && base[-1] != '\\') base--;
+    return !_stricmp(base, a) || (b && !_stricmp(base, b)) || (c && !_stricmp(base, c));
+}
+
+static int AlreadySaved(HWND w)
+{
+    for (int i = 0; i < g_savedN; i++)
+        if (g_saved[i].w == w) return 1;
+    return 0;
+}
+
+static void StealthOthers(HWND ldb)
+{
+    HWND w = GetTopWindow(NULL);
+    while (w) {
+        if (w != ldb && IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) {
+            char title[128];
+            GetWindowTextA(w, title, sizeof title);
+            LONG_PTR ex = GetWindowLongPtrA(w, GWL_EXSTYLE);
+            if (title[0] && !(ex & WS_EX_TOOLWINDOW) && !AlreadySaved(w) &&
+                !ProcNameIs(w, "LockDownBrowser.exe", "LockDownBrowserOEM.exe",
+                               "explorer.exe") &&
+                !ProcNameIs(w, "dwm.exe", "ldb_unlock.exe", NULL)) {
+                if (g_savedN < 256) {
+                    g_saved[g_savedN].w = w;
+                    g_saved[g_savedN].ex = ex;
+                    g_savedN++;
+                    SetWindowLongPtrA(w, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+                    L("stealth 0x%p title='%.60s'", (void *)w, title);
+                }
+            }
+        }
+        w = GetWindow(w, GW_HWNDNEXT);
+    }
+}
+
+static void RestoreStealth(void)
+{
+    for (int i = 0; i < g_savedN; i++) {
+        if (IsWindow(g_saved[i].w))
+            SetWindowLongPtrA(g_saved[i].w, GWL_EXSTYLE, g_saved[i].ex);
+    }
+    if (g_savedN) L("restored %d windows from stealth", g_savedN);
+    g_savedN = 0;
+}
+
+/* console closed / logoff: put the taskbar buttons back before dying */
+static BOOL WINAPI OnConsoleCtrl(DWORD type)
+{
+    RestoreStealth();
+    return FALSE;
+}
+
+int main(int argc, char **argv)
+{
+    g_stealth = (argc > 1 && !_stricmp(argv[1], "-stealth"));
+
     /* log next to the exe, not in the (arbitrary) working directory */
     char exePath[MAX_PATH], logPath[MAX_PATH];
     GetModuleFileNameA(NULL, exePath, MAX_PATH);
@@ -91,7 +176,12 @@ int main(void)
     strcpy_s(logPath, sizeof logPath, exePath);
     strcat_s(logPath, sizeof logPath, "ldb_unlock.log");
 
-    fopen_s(&g_log, logPath, "a");
+    g_log = _fsopen(logPath, "a", _SH_DENYNO); /* shared: two instances OK */
+    if (!g_log) { /* main log held by a stale instance? use a fallback */
+        strcpy_s(logPath, sizeof logPath, exePath);
+        strcat_s(logPath, sizeof logPath, "ldb_unlock2.log");
+        g_log = _fsopen(logPath, "a", _SH_DENYNO);
+    }
     if (!g_log) { puts("cannot open ldb_unlock.log"); return 1; }
 
     /* are we elevated? LDB runs as admin, and an unelevated unlocker
@@ -104,13 +194,19 @@ int main(void)
             elevated = te.TokenIsElevated;
         CloseHandle(tok);
     }
-    L("=== ldb_unlock v3 starting (pid %lu, elevated=%d) ===",
-      GetCurrentProcessId(), elevated);
+    L("=== ldb_unlock v4 starting (pid %lu, elevated=%d, stealth=%d) ===",
+      GetCurrentProcessId(), elevated, g_stealth);
     if (!elevated)
         L("WARNING: not elevated - LockDown Browser runs as admin; "
           "style changes on its window WILL fail. Run as administrator.");
-    puts(elevated ? "ldb_unlock v3 running (elevated) - close this console to stop"
-                  : "ldb_unlock v3 running (NOT elevated - LDB needs admin, so do we!)");
+    puts(elevated ? "ldb_unlock v4 running (elevated) - close this console to stop"
+                  : "ldb_unlock v4 running (NOT elevated - LDB needs admin, so do we!)");
+    if (g_stealth) {
+        puts("stealth mode: other apps will vanish from LDB's app-scan "
+             "while it runs (restored when LDB closes)");
+        SetConsoleCtrlHandler(OnConsoleCtrl, TRUE);
+        StealthOthers(NULL); /* hide everything BEFORE LDB starts scanning */
+    }
 
     RECT wa;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
@@ -162,16 +258,18 @@ int main(void)
                 lastStatus = GetTickCount();
                 char title[128] = "";
                 GetWindowTextA(w, title, sizeof title);
-                L("status: title='%.60s' style=0x%llx ex=0x%llx fixes=%d",
+                L("status: title='%.60s' style=0x%llx ex=0x%llx fixes=%d stealthed=%d",
                   title,
                   (unsigned long long)GetWindowLongPtrA(w, GWL_STYLE),
                   (unsigned long long)GetWindowLongPtrA(w, GWL_EXSTYLE),
-                  fixes);
+                  fixes, g_savedN);
             }
         } else if (cur) {
             L("window gone - waiting for a new one");
             cur = NULL;
+            if (g_stealth) RestoreStealth();
         }
+        if (w && g_stealth) StealthOthers(w);
         ClipCursor(NULL); /* free the mouse from any clip rectangle */
         Sleep(100);
     }

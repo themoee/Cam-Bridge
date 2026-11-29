@@ -27,3 +27,4 @@ hardening_backup.json
 .elevated/
 boot_result.txt
 recovery_result.txt
+ldb_unlock*.log
