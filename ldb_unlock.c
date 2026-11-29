@@ -82,10 +82,35 @@ static HWND FindLdbWindow(int verbose)
 
 int main(void)
 {
-    fopen_s(&g_log, "ldb_unlock.log", "a");
+    /* log next to the exe, not in the (arbitrary) working directory */
+    char exePath[MAX_PATH], logPath[MAX_PATH];
+    GetModuleFileNameA(NULL, exePath, MAX_PATH);
+    char *slash = strrchr(exePath, '\\');
+    if (slash) { *(slash + 1) = '\0'; }
+    else        { exePath[0] = '\0'; }
+    strcpy_s(logPath, sizeof logPath, exePath);
+    strcat_s(logPath, sizeof logPath, "ldb_unlock.log");
+
+    fopen_s(&g_log, logPath, "a");
     if (!g_log) { puts("cannot open ldb_unlock.log"); return 1; }
-    L("=== ldb_unlock v2 starting (pid %lu) ===", GetCurrentProcessId());
-    puts("ldb_unlock v2 running - close this console to stop");
+
+    /* are we elevated? LDB runs as admin, and an unelevated unlocker
+     * cannot touch its window (UIPI) - every style call silently fails */
+    BOOL elevated = FALSE;
+    HANDLE tok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        TOKEN_ELEVATION te; DWORD sz = 0;
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof te, &sz))
+            elevated = te.TokenIsElevated;
+        CloseHandle(tok);
+    }
+    L("=== ldb_unlock v3 starting (pid %lu, elevated=%d) ===",
+      GetCurrentProcessId(), elevated);
+    if (!elevated)
+        L("WARNING: not elevated - LockDown Browser runs as admin; "
+          "style changes on its window WILL fail. Run as administrator.");
+    puts(elevated ? "ldb_unlock v3 running (elevated) - close this console to stop"
+                  : "ldb_unlock v3 running (NOT elevated - LDB needs admin, so do we!)");
 
     RECT wa;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
