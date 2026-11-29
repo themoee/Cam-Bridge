@@ -202,8 +202,9 @@ int main(int argc, char **argv)
     puts(elevated ? "ldb_unlock v4 running (elevated) - close this console to stop"
                   : "ldb_unlock v4 running (NOT elevated - LDB needs admin, so do we!)");
     if (g_stealth) {
-        puts("stealth mode: other apps will vanish from LDB's app-scan "
-             "while it runs (restored when LDB closes)");
+        puts("stealth mode: ALL other apps stay hidden from LDB's app-scan");
+        puts("for the whole session (even ones you open later). Close THIS");
+        puts("console to stop and restore your taskbar icons.");
         SetConsoleCtrlHandler(OnConsoleCtrl, TRUE);
         StealthOthers(NULL); /* hide everything BEFORE LDB starts scanning */
     }
@@ -267,9 +268,13 @@ int main(int argc, char **argv)
         } else if (cur) {
             L("window gone - waiting for a new one");
             cur = NULL;
-            if (g_stealth) RestoreStealth();
+            /* NOTE: do NOT restore stealth here anymore. LDB relaunches
+             * (exam retries) need apps hidden again, and apps opened while
+             * LDB is closed would otherwise show in the next scan. Stealth
+             * now runs the whole session; everything is restored when you
+             * close this console window. */
         }
-        if (w && g_stealth) StealthOthers(w);
+        if (g_stealth) StealthOthers(w); /* continuous: hide new apps too */
         ClipCursor(NULL); /* free the mouse from any clip rectangle */
         Sleep(100);
     }
